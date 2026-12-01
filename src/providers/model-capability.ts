@@ -668,13 +668,13 @@ interface SyncSavedCapabilityOptions {
         getNodeAvailableModels?: (force?: boolean) => Promise<string[] | null>;
         getNodeModelMetadata?: () => Promise<Record<string, ModelMetadata> | null>;
     } | null;
+    waitForRefresh?: boolean;
 }
 
 /**
  * 节点配置保存后同步能力缓存。
- * 优先强刷最新上游模型与元数据；若节点已禁用或强刷瞬时失败，
- * 但配置里带回了显式更新的 supportedModelsBaseline，则同步收敛既有缓存条目，
- * 避免界面保存后立即重载列表时读回过期缓存。
+ * 先用随表单提交的 supportedModelsBaseline 立即收敛本地缓存，避免保存接口阻塞在网络探测上；
+ * 启用节点再异步触发后台强刷以补齐最新上游模型与 modelMetadata。
  */
 export async function syncSavedNodeCapability(
     providerType: string,
@@ -684,57 +684,66 @@ export async function syncSavedNodeCapability(
     if (!providerType || !nodeConfig) return;
     if (!isDynamicProvider(providerType) && !usesManagedModelList(providerType)) return;
 
-    const { globalConfig = CONFIG, adapter = null } = options;
-    const refreshed = !nodeConfig.isDisabled
-        ? await refreshNodeCapability(providerType, nodeConfig, {
-            intent: 'force',
-            reason: 'node-updated',
-            globalConfig,
-            ...(adapter ? { adapter } : {})
-        })
-        : null;
-
-    if (refreshed && !refreshed.lastError) {
-        return;
-    }
+    const { globalConfig = CONFIG, adapter = null, waitForRefresh = false } = options;
 
     const baselineModels = Array.isArray(nodeConfig.supportedModelsBaseline)
         ? normalizeModelIds(nodeConfig.supportedModelsBaseline)
         : [];
-    if (baselineModels.length === 0) return;
+    if (baselineModels.length > 0) {
+        const key = capabilityKey(providerType, nodeConfig);
+        const store = getCapabilityStore();
+        const existing = store.getEntry(key);
+        const existingModels = normalizeModelIds(existing?.models || []);
+        const changed = !existing
+            || existingModels.length !== baselineModels.length
+            || existingModels.some((model, index) => model !== baselineModels[index]);
 
-    const key = capabilityKey(providerType, nodeConfig);
-    const store = getCapabilityStore();
-    const existing = store.getEntry(key);
-    if (!existing) return;
+        if (changed) {
+            const allowed = new Set(baselineModels);
+            const filteredMetadata: Record<string, ModelMetadata> = {};
+            const rawMetadata = (existing?.modelMetadata || {}) as Record<string, ModelMetadata>;
+            for (const [modelId, metadata] of Object.entries(rawMetadata)) {
+                if (allowed.has(modelId)) {
+                    filteredMetadata[modelId] = metadata;
+                }
+            }
 
-    const existingModels = normalizeModelIds(existing.models || []);
-    if (existingModels.length === baselineModels.length
-        && existingModels.every((model, index) => model === baselineModels[index])) {
-        return;
-    }
-
-    const allowed = new Set(baselineModels);
-    const filteredMetadata: Record<string, ModelMetadata> = {};
-    const rawMetadata = (existing.modelMetadata || {}) as Record<string, ModelMetadata>;
-    for (const [modelId, metadata] of Object.entries(rawMetadata)) {
-        if (allowed.has(modelId)) {
-            filteredMetadata[modelId] = metadata;
+            store.setEntry(key, {
+                ...(existing || {}),
+                providerType,
+                uuid: nodeConfig.uuid || null,
+                models: baselineModels,
+                modelMetadata: filteredMetadata,
+                fetchedAt: existing?.fetchedAt || 0,
+                source: existing?.source || CAPABILITY_SOURCE.LIVE,
+                lastError: null,
+                consecutiveFailures: 0,
+                nextRefreshAt: 0
+            });
+            await store.flush();
+            logger.info(`[ModelCapability] ${key} aligned with saved baseline: ${baselineModels.length} models`);
         }
     }
 
-    store.setEntry(key, {
-        ...existing,
-        providerType,
-        uuid: nodeConfig.uuid || null,
-        models: baselineModels,
-        modelMetadata: filteredMetadata,
-        lastError: null,
-        consecutiveFailures: 0,
-        nextRefreshAt: 0
+    if (nodeConfig.isDisabled || (!adapter && !isBackgroundRefreshEnabled())) {
+        return;
+    }
+
+    const refreshTask = refreshNodeCapability(providerType, nodeConfig, {
+        intent: 'force',
+        reason: 'node-updated',
+        globalConfig,
+        ...(adapter ? { adapter } : {})
+    }).catch((error: unknown) => {
+        logger.warn(`[ModelCapability] Background refresh after saving ${providerType}:${nodeConfig.uuid || 'default'} failed: ${(error as Error).message}`);
+        return null;
     });
-    await store.flush();
-    logger.info(`[ModelCapability] ${key} aligned with saved baseline: ${baselineModels.length} models`);
+
+    if (waitForRefresh) {
+        await refreshTask;
+    } else {
+        void refreshTask;
+    }
 }
 
 /**

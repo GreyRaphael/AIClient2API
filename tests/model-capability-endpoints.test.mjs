@@ -280,8 +280,10 @@ describe('Model capability endpoint consistency', () => {
     test('刷新上游模型并保存后，GET /providers/:type 立即返回新模型数而不回退旧缓存', async () => {
         const oldModels = Array.from({ length: 11 }, (_, idx) => `old-model-${idx + 1}`);
         const freshModels = ['m-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7', 'm-8'];
+        let upstreamModelCalls = 0;
         const server = createServer((req, res) => {
             if (req.url === '/models') {
+                upstreamModelCalls += 1;
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ data: freshModels.map((id) => ({ id })) }));
                 return;
@@ -350,6 +352,7 @@ describe('Model capability endpoint consistency', () => {
             const updatePayload = parseResponse(updateRes);
             expect(updatePayload.success).toBe(true);
             expect(updatePayload.provider.candidateModels).toEqual(freshModels);
+            expect(upstreamModelCalls).toBe(1);
 
             // 3. 模拟保存后界面重载节点列表
             const listRes = createResponse();
