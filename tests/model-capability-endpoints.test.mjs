@@ -1,7 +1,13 @@
 import { describe, test, beforeEach, afterEach } from 'node:test';
 import { expect, jest } from './support/harness.mjs';
+import { createServer } from 'node:http';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import os from 'node:os';
+import path from 'node:path';
 
 import { ENDPOINT_TYPE } from '../src/utils/protocol.ts';
+import { invalidateServiceAdapter } from '../src/providers/adapter.ts';
 import { ProviderPoolManager } from '../src/providers/provider-pool-manager.ts';
 import {
     CAPABILITY_SOURCE,
@@ -11,9 +17,13 @@ import {
     resolveNodeCapability,
     setCapabilityStore
 } from '../src/providers/model-capability.ts';
-import { handleGetProviders } from '../src/ui-modules/provider-api.ts';
-import { handleGetProviderModels, handleGetProviderModelMetadata } from '../src/ui-modules/provider-health-models.ts';
+import { handleGetProviders, handleGetProviderType, handleUpdateProvider } from '../src/ui-modules/provider-api.ts';
+import { handleDetectProviderModels, handleGetProviderModels, handleGetProviderModelMetadata } from '../src/ui-modules/provider-health-models.ts';
 import { CONFIG } from '../src/core/config-manager.ts';
+
+function createJsonRequest(payload) {
+    return Readable.from([Buffer.from(JSON.stringify(payload))]);
+}
 
 function createResponse() {
     return {
@@ -265,5 +275,92 @@ describe('Model capability endpoint consistency', () => {
             support_images: false,
             support_efforts: ['high', 'max']
         });
+    });
+
+    test('刷新上游模型并保存后，GET /providers/:type 立即返回新模型数而不回退旧缓存', async () => {
+        const oldModels = Array.from({ length: 11 }, (_, idx) => `old-model-${idx + 1}`);
+        const freshModels = ['m-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7', 'm-8'];
+        const server = createServer((req, res) => {
+            if (req.url === '/models') {
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ data: freshModels.map((id) => ({ id })) }));
+                return;
+            }
+            res.writeHead(404);
+            res.end();
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'provider-update-cap-'));
+        const poolsFile = path.join(dir, 'provider_pools.json');
+        const nodeUuid = 'custom-sync-node-1';
+
+        try {
+            const { port } = server.address();
+            const initialPools = {
+                'openai-custom': [{
+                    uuid: nodeUuid,
+                    OPENAI_API_KEY: 'sk-test',
+                    OPENAI_BASE_URL: `http://127.0.0.1:${port}`,
+                    isDisabled: false,
+                    isHealthy: true,
+                    supportedModels: oldModels.slice(0, 5),
+                    supportedModelsBaseline: oldModels
+                }]
+            };
+            writeFileSync(poolsFile, JSON.stringify(initialPools, null, 2), 'utf-8');
+
+            store.setEntry(capabilityKey('openai-custom', { uuid: nodeUuid }), liveEntry(oldModels));
+
+            const localConfig = { PROVIDER_POOLS_FILE_PATH: poolsFile };
+            const localManager = new ProviderPoolManager(initialPools, { globalConfig: localConfig });
+            localManager.initializeProviderStatus();
+
+            // 1. 模拟点击「刷新上游模型」
+            const detectRes = createResponse();
+            await handleDetectProviderModels(
+                createJsonRequest({ providerConfig: initialPools['openai-custom'][0] }),
+                detectRes,
+                localConfig,
+                localManager,
+                'openai-custom',
+                nodeUuid
+            );
+            const detectPayload = parseResponse(detectRes);
+            expect(detectPayload.models).toEqual(freshModels);
+
+            // 2. 模拟勾选其中 3 个模型并点击「保存」
+            const selected = ['m-1', 'm-2', 'm-3'];
+            const updateRes = createResponse();
+            await handleUpdateProvider(
+                createJsonRequest({
+                    providerConfig: {
+                        OPENAI_API_KEY: 'sk-test',
+                        OPENAI_BASE_URL: `http://127.0.0.1:${port}`,
+                        supportedModels: selected,
+                        supportedModelsBaseline: detectPayload.models
+                    }
+                }),
+                updateRes,
+                localConfig,
+                localManager,
+                'openai-custom',
+                nodeUuid
+            );
+            const updatePayload = parseResponse(updateRes);
+            expect(updatePayload.success).toBe(true);
+            expect(updatePayload.provider.candidateModels).toEqual(freshModels);
+
+            // 3. 模拟保存后界面重载节点列表
+            const listRes = createResponse();
+            await handleGetProviderType(listRes, localConfig, localManager, 'openai-custom');
+            const listedNode = parseResponse(listRes).providers[0];
+            expect(listedNode.candidateModels).toEqual(freshModels);
+            expect(listedNode.selectedModels).toEqual(selected);
+        } finally {
+            invalidateServiceAdapter('openai-custom', nodeUuid);
+            await new Promise((resolve) => server.close(resolve));
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 });

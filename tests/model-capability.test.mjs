@@ -18,6 +18,7 @@ import {
     setCapabilityStore,
     startCapabilityRefreshLoop,
     stopCapabilityRefreshLoop,
+    syncSavedNodeCapability,
     warmProviderCapabilities
 } from '../src/providers/model-capability.ts';
 import { CONFIG } from '../src/core/config-manager.ts';
@@ -526,5 +527,74 @@ describe('Model Capability', () => {
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    });
+
+    test('syncSavedNodeCapability 保存后强刷最新模型与 metadata，覆盖过期缓存', async () => {
+        activeStore.setEntry(capabilityKey('trae', { uuid: 'save-node' }), {
+            ...liveEntry(['old-1', 'old-2', 'old-3']),
+            modelMetadata: { 'old-1': { display_name: 'Old 1', context_length: 1000, max_output_tokens: 100, support_images: false, support_efforts: null } }
+        });
+
+        await syncSavedNodeCapability('trae', {
+            uuid: 'save-node',
+            supportedModels: ['new-1'],
+            supportedModelsBaseline: ['new-1', 'new-2']
+        }, {
+            adapter: {
+                getNodeAvailableModels: jest.fn().mockResolvedValue(['new-1', 'new-2']),
+                getNodeModelMetadata: jest.fn().mockResolvedValue({
+                    'new-1': { display_name: 'New 1', context_length: 200000, max_output_tokens: 32000, support_images: true, support_efforts: null }
+                })
+            }
+        });
+
+        const capability = resolveNodeCapability('trae', {
+            uuid: 'save-node',
+            supportedModels: ['new-1'],
+            supportedModelsBaseline: ['new-1', 'new-2']
+        });
+        expect(capability.candidateModels).toEqual(['new-1', 'new-2']);
+        expect(capability.selectedModels).toEqual(['new-1']);
+        expect(capability.modelMetadata['new-1']?.display_name).toBe('New 1');
+    });
+
+    test('syncSavedNodeCapability 强刷失败或禁用时按新 baseline 收敛缓存；未改 baseline 则保留失败元数据', async () => {
+        activeStore.setEntry(capabilityKey('trae', { uuid: 'fallback-node' }), {
+            ...liveEntry(['old-1', 'old-2', 'keep-1']),
+            modelMetadata: {
+                'old-1': { display_name: 'Old 1', context_length: 1000, max_output_tokens: 100, support_images: false, support_efforts: null },
+                'keep-1': { display_name: 'Keep 1', context_length: 2000, max_output_tokens: 200, support_images: true, support_efforts: null }
+            }
+        });
+
+        // 场景 A：刚点过刷新拿到了新 baseline（2 个模型），保存时强刷瞬时失败，应按新 baseline 收敛
+        await syncSavedNodeCapability('trae', {
+            uuid: 'fallback-node',
+            supportedModels: ['keep-1'],
+            supportedModelsBaseline: ['keep-1', 'new-2']
+        }, {
+            adapter: { getNodeAvailableModels: jest.fn().mockRejectedValue(new Error('429 rate limited')) }
+        });
+
+        const aligned = resolveNodeCapability('trae', {
+            uuid: 'fallback-node',
+            supportedModels: ['keep-1'],
+            supportedModelsBaseline: ['keep-1', 'new-2']
+        });
+        expect(aligned.candidateModels).toEqual(['keep-1', 'new-2']);
+        expect(aligned.selectedModels).toEqual(['keep-1']);
+        expect(aligned.entry?.modelMetadata?.['old-1']).toBeUndefined();
+        expect(aligned.entry?.modelMetadata?.['keep-1']?.display_name).toBe('Keep 1');
+
+        // 场景 B：未改 baseline（与现有缓存一致）但强刷失败，保留 lastError 以维持退避信号
+        await syncSavedNodeCapability('trae', {
+            uuid: 'fallback-node',
+            supportedModels: ['keep-1'],
+            supportedModelsBaseline: ['keep-1', 'new-2']
+        }, {
+            adapter: { getNodeAvailableModels: jest.fn().mockRejectedValue(new Error('429 still limited')) }
+        });
+        const preserved = resolveNodeCapability('trae', { uuid: 'fallback-node' });
+        expect(preserved.entry?.lastError).toBe('429 still limited');
     });
 });

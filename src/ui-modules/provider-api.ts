@@ -7,7 +7,7 @@ import { atomicWriteFile } from '../utils/file-lock.ts';
 import { normalizeProviderConfigFields } from '../utils/provider-config-normalizer.ts';
 import { generateUUID, createProviderConfig, formatSystemPath, detectProviderFromPath } from '../utils/provider-utils.ts';
 import { getRegisteredProviders, invalidateServiceAdapter } from '../providers/adapter.ts';
-import { refreshNodeCapability, isDynamicProvider } from '../providers/model-capability.ts';
+import { refreshNodeCapability, syncSavedNodeCapability, isDynamicProvider } from '../providers/model-capability.ts';
 import { TRAE_PROVIDER_DEFAULTS } from '../providers/trae/trae-channel.ts';
 import type { ProviderPoolManager } from '../providers/provider-pool-manager.ts';
 import type {
@@ -248,23 +248,51 @@ async function _handleAddProvider(res: ServerResponse, currentConfig: GlobalConf
     }
 }
 
+interface UpdatedProviderResult {
+    filePath: string;
+    updatedProvider: ProviderConfig;
+}
+
 /**
  * 更新特定提供商配置
  */
 export async function handleUpdateProvider(req: IncomingMessage, res: ServerResponse, currentConfig: GlobalConfigLike, providerPoolManager: ProviderPoolManager | null, providerType: string, providerUuid: string) {
     try {
         const body = await getRequestBody(req);
-        return await withProviderPoolsLock(
+        const saved = await withProviderPoolsLock<UpdatedProviderResult | boolean>(
             currentConfig,
             () => _handleUpdateProvider(res, currentConfig, providerPoolManager, providerType, providerUuid, body),
             (err) => respondProviderPoolsFailure(res, err)
         );
+        if (typeof saved === 'boolean') return saved;
+
+        await syncSavedNodeCapability(providerType, saved.updatedProvider, { globalConfig: currentConfig }).catch((error: unknown) => {
+            logger.warn(`[UI API] Failed to sync capability after updating provider ${providerUuid}: ${getErrorMessage(error)}`);
+        });
+
+        const sanitized = sanitizeProviderData(saved.updatedProvider, true);
+        const capability = resolveNodeCapabilityMeta(providerType, saved.updatedProvider);
+        if (capability) applyCapabilityMeta(sanitized, capability);
+
+        broadcastEvent('config_update', {
+            action: 'update',
+            filePath: saved.filePath,
+            providerType,
+            providerConfig: sanitizeProviderData(saved.updatedProvider),
+            timestamp: new Date().toISOString()
+        });
+
+        return sendJson(res, 200, {
+            success: true,
+            message: 'Provider updated successfully',
+            provider: sanitized
+        });
     } catch (err: unknown) {
         return respondProviderPoolsFailure(res, err);
     }
 }
 
-async function _handleUpdateProvider(res: ServerResponse, currentConfig: GlobalConfigLike, providerPoolManager: ProviderPoolManager | null, providerType: string, providerUuid: string, body: Record<string, unknown>) {
+async function _handleUpdateProvider(res: ServerResponse, currentConfig: GlobalConfigLike, providerPoolManager: ProviderPoolManager | null, providerType: string, providerUuid: string, body: Record<string, unknown>): Promise<UpdatedProviderResult | boolean> {
     try {
         const { providerConfig } = body;
 
@@ -321,19 +349,7 @@ async function _handleUpdateProvider(res: ServerResponse, currentConfig: GlobalC
         logger.info(`[UI API] Updated provider ${providerUuid} in ${providerType}`);
         invalidateServiceAdapter(providerType, providerUuid);
 
-        broadcastEvent('config_update', {
-            action: 'update',
-            filePath,
-            providerType,
-            providerConfig: sanitizeProviderData(updatedProvider),
-            timestamp: new Date().toISOString()
-        });
-
-        return sendJson(res, 200, {
-            success: true,
-            message: 'Provider updated successfully',
-            provider: sanitizeProviderData(updatedProvider, true)
-        });
+        return { filePath, updatedProvider };
     } catch (error: unknown) {
         return sendOperationError(res, 500, error);
     }

@@ -14,6 +14,7 @@ import {
 import { getDynamicProviderTypes, getProviderCapabilityTtlMs } from './provider-registry.ts';
 import { mergeModelMetadata, normalizeModelMetadataMap } from './model-metadata.ts';
 import type { ModelMetadata } from './model-metadata.ts';
+import type { GlobalConfigLike, ProviderConfig } from './provider-types.ts';
 import type { DynamicPayload } from '../../types/dynamic-payload.js';
 
 /**
@@ -659,6 +660,81 @@ export async function refreshNodeCapability(
 
     inFlightRefreshes.set(key, refreshPromise);
     return refreshPromise;
+}
+
+interface SyncSavedCapabilityOptions {
+    globalConfig?: GlobalConfigLike;
+    adapter?: {
+        getNodeAvailableModels?: (force?: boolean) => Promise<string[] | null>;
+        getNodeModelMetadata?: () => Promise<Record<string, ModelMetadata> | null>;
+    } | null;
+}
+
+/**
+ * 节点配置保存后同步能力缓存。
+ * 优先强刷最新上游模型与元数据；若节点已禁用或强刷瞬时失败，
+ * 但配置里带回了显式更新的 supportedModelsBaseline，则同步收敛既有缓存条目，
+ * 避免界面保存后立即重载列表时读回过期缓存。
+ */
+export async function syncSavedNodeCapability(
+    providerType: string,
+    nodeConfig: ProviderConfig,
+    options: SyncSavedCapabilityOptions = {}
+): Promise<void> {
+    if (!providerType || !nodeConfig) return;
+    if (!isDynamicProvider(providerType) && !usesManagedModelList(providerType)) return;
+
+    const { globalConfig = CONFIG, adapter = null } = options;
+    const refreshed = !nodeConfig.isDisabled
+        ? await refreshNodeCapability(providerType, nodeConfig, {
+            intent: 'force',
+            reason: 'node-updated',
+            globalConfig,
+            ...(adapter ? { adapter } : {})
+        })
+        : null;
+
+    if (refreshed && !refreshed.lastError) {
+        return;
+    }
+
+    const baselineModels = Array.isArray(nodeConfig.supportedModelsBaseline)
+        ? normalizeModelIds(nodeConfig.supportedModelsBaseline)
+        : [];
+    if (baselineModels.length === 0) return;
+
+    const key = capabilityKey(providerType, nodeConfig);
+    const store = getCapabilityStore();
+    const existing = store.getEntry(key);
+    if (!existing) return;
+
+    const existingModels = normalizeModelIds(existing.models || []);
+    if (existingModels.length === baselineModels.length
+        && existingModels.every((model, index) => model === baselineModels[index])) {
+        return;
+    }
+
+    const allowed = new Set(baselineModels);
+    const filteredMetadata: Record<string, ModelMetadata> = {};
+    const rawMetadata = (existing.modelMetadata || {}) as Record<string, ModelMetadata>;
+    for (const [modelId, metadata] of Object.entries(rawMetadata)) {
+        if (allowed.has(modelId)) {
+            filteredMetadata[modelId] = metadata;
+        }
+    }
+
+    store.setEntry(key, {
+        ...existing,
+        providerType,
+        uuid: nodeConfig.uuid || null,
+        models: baselineModels,
+        modelMetadata: filteredMetadata,
+        lastError: null,
+        consecutiveFailures: 0,
+        nextRefreshAt: 0
+    });
+    await store.flush();
+    logger.info(`[ModelCapability] ${key} aligned with saved baseline: ${baselineModels.length} models`);
 }
 
 /**
