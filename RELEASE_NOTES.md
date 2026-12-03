@@ -1,8 +1,8 @@
-# AIClient-2API 发布说明 (v8.9.7)
+# AIClient-2API 发布说明 (v8.9.8)
 
-> ## 🛡️ Antigravity 429 指纹风控通用治理与诊断日志增强
+> ## 🧹 运行时内存/句柄泄漏治理与节点保存能力同步优化
 >
-> **版本重点**：彻底解决 DeepSeek Harness、Hermes Agent 等第三方 AI Agent 客户端访问 Antigravity 上游时因 `systemInstruction` 指纹触发 HTTP 429（`RESOURCE_EXHAUSTED` / `rateLimitExceeded`）的问题。放弃难以维护的黑名单正则清洗，改为更通用的 **统一 `systemInstruction` 显式授权 + 原始系统提示词无损迁移** 方案；同时增强 429 上游 RPC 错误详情与脱敏请求摘要日志，并消除热路径多余序列化开销。
+> **版本重点**：修复 Node 26 下 `AbortSignal.any()` 监听器未解绑导致的请求级内存永久泄漏与日志流文件描述符泄漏；同步优化 WebUI 保存提供商节点时的能力缓存收敛与异步强刷，消除保存按钮阻塞延迟与模型列表回退旧缓存的问题。
 
 ---
 
@@ -13,26 +13,26 @@
 
 ---
 
-## 一、Antigravity 429 指纹风控通用治理
+## 一、运行时内存与句柄泄漏修复
 
-1. **统一 `systemInstruction` + 原始系统提示词无损迁入 `contents[0]`**
-   - 经真实上游对照验证，Antigravity 风控仅扫描 `request.systemInstruction` 全文，对 `contents` 与 `tools` 描述不触发该风控。
-   - 在 `src/providers/gemini/antigravity-transforms.ts` 中移除所有第三方客户端黑名单正则清洗与重复的 `ensureRolesInContents` 遍历，改为 `liftSystemInstructionToContents`：
-     - 将 `request.systemInstruction` 统一为显式授权文案，指导模型将首条用户消息头部的 `<developer_instructions>` 块视为权威系统指令（防止模型将其误判为提示词注入）；
-     - 将客户端原始系统提示词**一字不改**地前置到 `contents[0].parts[0]`（若首条非 `user` 或 `contents` 为空则前置新 `user` turn；图像模型不注入文本助手身份）。
-   - 先基于原始首条用户消息计算稳定 `sessionId`，再执行系统提示词迁移，确保同客户端不同会话不撞 `sessionId`、多轮对话 `sessionId` 与 Prompt Cache 前缀保持稳定。
-   - 彻底免维护黑名单规则，兼容任意第三方 Agent Harness，同时不再篡改用户对话正文。
+1. **修复 `AbortSignal.any()` 组合信号监听器强引用泄漏**
+   - 在 `src/handlers/stream-lifecycle.ts` 的 `createStreamAbortScope` 中，将 `combinedSignal.removeEventListener('abort', onAbort)` 移至 `!isFirstFrame` 判断之前执行。
+   - 首帧与重试帧在 `detach()` / `using` 作用域退出时均会卸载组合信号上的 `abort` 监听器，防止正常结束的请求被 Node 内部 `gcPersistentSignals` 长期强引用并连带滞留 `res` / `req` / 请求体数据。
+
+2. **立即释放请求体解析原始分片**
+   - 在 `src/utils/common.ts` 的 `getRequestBody` 中，于 `fail`、`rejectTooLarge` 以及 `end`（含 `finally` 兜底）阶段及时执行 `chunks.length = 0`，避免 `req` 闭包长期持有请求体原始 `Buffer[]`。
+
+3. **修复日志流重载与模式切换时的文件描述符泄漏**
+   - 在 `src/utils/logger.ts` 的 `Logger.initialize` 与 `Logger.initializeFileLogging` 中统一通过 `this.close()` 关闭旧写入流并置空引用，确保 WebUI 重载配置或切换至 `console` / `none` 模式时及时释放旧 fd。
 
 ---
 
-## 二、429 诊断能力增强与热路径优化
+## 二、节点保存能力缓存同步与非阻塞优化
 
-1. **上游错误详情与 429 请求摘要日志**
-   - 在 `src/providers/gemini/antigravity-core.ts` 中新增 `formatAntigravityErrorDetails` 与 `formatAntigravityRequestSummary`，错误日志自动提取并打印 Google RPC 响应中的 `rpcStatus`、`reason` 与 `details`，并在首次 429 时输出脱敏请求结构摘要（模型、`payloadBytes`、`sessionId`、轮次流向、工具列表及额外字段）。
-
-2. **消除热路径多余序列化与重复遍历**
-   - 为 `#logRequestSummaryIfNeeded` 增加 `logger.shouldLog('debug')` 守卫，并直接复用发请求时已序列化的 `serializedBody` 字节数，避免默认 `info` 日志级别下每次请求重复执行全量 `JSON.stringify`。
-   - 收敛 `buildAntigravityPayload` 为单次 `contents` 规范化遍历。
+1. **立即按基线收敛本地缓存 + 后台异步强刷**
+   - 在 `src/providers/model-capability.ts` 新增 `syncSavedNodeCapability`，并在 `src/ui-modules/provider-api.ts` 的 `handleUpdateProvider` 保存节点后调用：
+     - 保存落盘后优先按表单提交的 `supportedModelsBaseline` 立即同步本地能力缓存并裁剪元数据，避免刷新上游模型后回退旧列表；
+     - 将启用节点的 `refreshNodeCapability` 改为后台异步执行，彻底消除前端保存按钮等待上游强刷的阻塞延迟。
 
 ---
 
@@ -40,10 +40,10 @@
 
 | 检查项 | 结果 |
 |---|---|
-| `npm run check:imports` | 150 个文件全部通过 |
-| `npm run test:runtime` | 运行时冒烟测试通过 |
-| Antigravity & Provider 能力单测 | **45 / 45 通过**（含 429 日志、统一迁移、跨轮 `sessionId` 与边界回归） |
-| 真实上游 `gemini-4-hydrogen-medium` E2E 验收 | **4 / 4 通过**（覆盖 OpenAI Chat 非流式、Anthropic Messages 流式、OpenAI Responses 多轮与 Tool Calling，均携带 DeepSeek Harness / Web GUI / Hermes 触发特征，全部 HTTP 200 且严格遵循系统指令） |
+| `node scripts/check-imports.mjs` | 150 个文件全部通过 |
+| `SMOKE_SERVER=1 npm run test:runtime` | 模块图加载与服务 `/health` 冒烟通过 |
+| 能力缓存与泄漏治理专项单测（5 个测试文件） | **56 / 56 通过**（含 `WeakRef` + GC 回收与 `WriteStream` 关闭回归） |
+| 后端核心单元测试（`npm test`） | **1044 通过**（WebUI 与完整门禁由 GitHub Actions CI 自动执行） |
 
 ---
 

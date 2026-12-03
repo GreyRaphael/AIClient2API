@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v8.9.8] - 2026-12-04
+
+### Fixed — 运行时内存/句柄泄漏治理与节点保存能力缓存同步
+
+- **请求生命周期 `AbortSignal.any()` 与请求体分片内存泄漏修复**：
+  - 在 [src/handlers/stream-lifecycle.ts](src/handlers/stream-lifecycle.ts) 的 `createStreamAbortScope` 中，将 `combinedSignal.removeEventListener('abort', onAbort)` 提前至 `!isFirstFrame` 早退判断之前，确保首帧与所有重试帧在 `detach()` / `[Symbol.dispose]()` 时均移除组合信号上的 `abort` 监听器，解除 Node `gcPersistentSignals` 对正常结束请求 `res` → `req` → 请求体链路的永久强引用。
+  - 在 [src/utils/common.ts](src/utils/common.ts) 的 `getRequestBody` 中，在 `fail`、`rejectTooLarge` 以及 `end` 解析（含 `finally` 兜底）阶段立即清空 `chunks`（`chunks.length = 0`），防止 `req` 被长期持有时滞留原始请求体 `Buffer[]`。
+  - 新增并完善回归测试 [tests/stream-abort-scope-leak.test.mjs](tests/stream-abort-scope-leak.test.mjs) 与 [tests/request-body-cleanup.test.mjs](tests/request-body-cleanup.test.mjs)，覆盖监听器清理、重试帧首帧隔离及 `WeakRef` + GC 回收验证。
+
+- **日志写入流重复初始化与切换模式 fd 泄漏修复**：
+  - 在 [src/utils/logger.ts](src/utils/logger.ts) 中完善 `Logger.close()` 并将其接入 `initialize()`（切换至 `'none'` 或 `'console'` 等非文件模式时主动关流）与 `initializeFileLogging()`（重载配置或重新初始化前先关闭旧流），避免 WebUI 重载配置或切换日志模式泄漏文件描述符。
+  - 新增 [tests/logger-stream-cleanup.test.mjs](tests/logger-stream-cleanup.test.mjs)，验证重载及模式切换后旧 `WriteStream` 正确触发 `close` 且新流正常落盘。
+
+- **节点保存能力缓存同步与非阻塞强刷**：
+  - 在 [src/providers/model-capability.ts](src/providers/model-capability.ts) 新增 `syncSavedNodeCapability` 并在 [src/ui-modules/provider-api.ts](src/ui-modules/provider-api.ts) 的 `handleUpdateProvider` 保存节点后调用：优先按随表单提交的 `supportedModelsBaseline` 立即收敛本地能力缓存并过滤元数据，不再阻塞保存接口；对启用节点后台异步触发 `refreshNodeCapability` 补齐最新上游模型与 `modelMetadata`，修复保存后模型列表回退旧缓存与保存按钮等待上游超时的问题。
+  - 补充并更新 [tests/model-capability.test.mjs](tests/model-capability.test.mjs) 与 [tests/model-capability-endpoints.test.mjs](tests/model-capability-endpoints.test.mjs) 回归用例。
+
+### Verified
+
+- `node scripts/check-imports.mjs`（150 文件通过）、`SMOKE_SERVER=1 npm run test:runtime`（模块图加载与服务 `/health` 冒烟通过）。
+- 能力缓存与泄漏治理专项测试（`model-capability.test.mjs`、`model-capability-endpoints.test.mjs`、`stream-abort-scope-leak.test.mjs`、`request-body-cleanup.test.mjs`、`logger-stream-cleanup.test.mjs`）**56/56 通过**；`npm test` 全部非 WebUI 后端用例 **1044 通过**（6 个 WebUI / parity 测试文件因本地未装 `@preact/signals` 开发依赖跳过，将在 GitHub Actions CI 完整执行）。
+
 ## [v8.9.7] - 2026-11-22
 
 ### Fixed & Changed — Antigravity 429 指纹风控通用治理与诊断日志增强
