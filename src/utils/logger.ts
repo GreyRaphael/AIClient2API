@@ -77,11 +77,14 @@ class Logger {
         
         if (this.config.outputMode === 'none') {
             this.config.enabled = false;
+            this.close();
             return;
         }
 
         if (this.config.outputMode === 'file' || this.config.outputMode === 'all') {
             this.initializeFileLogging();
+        } else {
+            this.close();
         }
     }
 
@@ -108,6 +111,9 @@ class Logger {
                 this.bytesAtStreamOpen = 0;
             }
             this.writtenBytes = 0;
+
+            // 重复初始化（如 WebUI 重载配置）时先关闭旧流，避免每次重载泄漏一个 fd
+            this.close();
 
             // 创建写入流
             this.logStream = fs.createWriteStream(this.currentLogFile, { flags: 'a' });
@@ -338,8 +344,8 @@ class Logger {
     close() {
         if (this.logStream && !this.logStream.destroyed) {
             this.logStream.end();
-            this.logStream = null;
         }
+        this.logStream = null;
     }
 
     /**

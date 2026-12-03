@@ -519,6 +519,7 @@ export function getRequestBody(
         const fail = (error: Error) => {
             if (settled) return;
             settled = true;
+            chunks.length = 0;
             if (typeof req.destroy === 'function') {
                 req.destroy();
             }
@@ -528,6 +529,7 @@ export function getRequestBody(
         const rejectTooLarge = (error: Error) => {
             if (settled) return;
             settled = true;
+            chunks.length = 0;
             if (typeof req.resume === 'function') {
                 req.resume();
             }
@@ -557,12 +559,17 @@ export function getRequestBody(
             }
             try {
                 const body = Buffer.concat(chunks).toString('utf8');
+                // 解析完成后立即释放原始分片：req 上的 error/end 监听器闭包会引用 chunks，
+                // 若 req 因任何原因被长期持有，整份请求体 Buffer 会随之泄漏。
+                chunks.length = 0;
                 if (!body.trim()) {
                     return resolve({});
                 }
                 resolve(JSON.parse(body) as Record<string, unknown>);
             } catch {
                 reject(new Error("Invalid JSON in request body."));
+            } finally {
+                chunks.length = 0;
             }
         });
         req.on('error', (err: Error) => {

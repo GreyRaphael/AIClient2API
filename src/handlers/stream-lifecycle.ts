@@ -293,6 +293,14 @@ export function createStreamAbortScope({
     }
 
     const detach = () => {
+        // 必须移除 combinedSignal 上的 abort 监听器（每一帧都会注册，重试帧也不例外）。
+        // AbortSignal.any() 产生的组合信号只要挂着非 weak 的 abort 监听器且尚未中止，
+        // Node 就会把它放进内部全局集合 gcPersistentSignals 强引用住；正常结束的请求永远不会 abort，
+        // 于是 signal → onAbort → 本作用域闭包(res) → req → getRequestBody 的 chunks
+        // 整条链（含完整请求体 Buffer）永久泄漏。
+        if (typeof combinedSignal.removeEventListener === 'function') {
+            combinedSignal.removeEventListener('abort', onAbort);
+        }
         if (!isFirstFrame || typeof res.off !== 'function') return;
         res.off('close', onClientClose);
         if (label === 'Stream') {
