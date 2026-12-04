@@ -616,4 +616,141 @@ describe('Model Capability', () => {
         const preserved = resolveNodeCapability('trae', { uuid: 'fallback-node' });
         expect(preserved.entry?.lastError).toBe('429 still limited');
     });
+
+    test('syncSavedNodeCapability 不复用保存前旧在途刷新，且旧任务失败/迟到不回滚新 baseline', async () => {
+        activeStore.setEntry(capabilityKey('trae', { uuid: 'race-node' }), liveEntry(['old-a', 'old-b']));
+
+        // 1. 保存前已有一次基于旧配置的 ui-view 刷新在途（稍后会失败）
+        let rejectOldRefresh;
+        const oldGate = new Promise((_, reject) => { rejectOldRefresh = reject; });
+        const oldAdapter = { getNodeAvailableModels: jest.fn(() => oldGate) };
+        const oldRefreshPromise = refreshNodeCapability('trae', { uuid: 'race-node' }, {
+            reason: 'ui-view',
+            adapter: oldAdapter
+        });
+
+        // 2. 用户改了配置并保存：立即对齐新 baseline，且后台用新 adapter 重新强刷（不复用 oldRefreshPromise）
+        const newAdapter = {
+            getNodeAvailableModels: jest.fn().mockResolvedValue(['fresh-1', 'fresh-2']),
+            getNodeModelMetadata: jest.fn().mockResolvedValue({
+                'fresh-1': { display_name: 'Fresh 1', context_length: 128000, max_output_tokens: 16000, support_images: true, support_efforts: null }
+            })
+        };
+        await syncSavedNodeCapability('trae', {
+            uuid: 'race-node',
+            supportedModels: ['fresh-1'],
+            supportedModelsBaseline: ['fresh-1', 'fresh-2']
+        }, { waitForRefresh: true, adapter: newAdapter });
+
+        expect(newAdapter.getNodeAvailableModels).toHaveBeenCalledTimes(1);
+
+        // 3. 旧在途刷新此时失败返回，绝不能把缓存覆写回 old-a / old-b 或挂上旧错误
+        rejectOldRefresh(new Error('401 Invalid token on old config'));
+        await oldRefreshPromise;
+
+        const current = resolveNodeCapability('trae', {
+            uuid: 'race-node',
+            supportedModels: ['fresh-1'],
+            supportedModelsBaseline: ['fresh-1', 'fresh-2']
+        });
+        expect(current.candidateModels).toEqual(['fresh-1', 'fresh-2']);
+        expect(current.selectedModels).toEqual(['fresh-1']);
+        expect(current.entry?.lastError).toBeNull();
+        expect(current.modelMetadata['fresh-1']?.display_name).toBe('Fresh 1');
+
+        // 4. 若旧在途刷新在保存（如禁用保存）后才成功返回旧列表，同样不得覆写新 baseline
+        let resolveStaleSuccess;
+        const staleSuccessGate = new Promise((resolve) => { resolveStaleSuccess = resolve; });
+        const staleSuccessPromise = refreshNodeCapability('trae', { uuid: 'race-node-success' }, {
+            reason: 'ui-view',
+            adapter: { getNodeAvailableModels: jest.fn(() => staleSuccessGate) }
+        });
+        await syncSavedNodeCapability('trae', {
+            uuid: 'race-node-success',
+            isDisabled: true,
+            supportedModelsBaseline: ['saved-1', 'saved-2']
+        });
+        resolveStaleSuccess(['stale-old-model']);
+        await staleSuccessPromise;
+        expect(resolveNodeCapability('trae', { uuid: 'race-node-success' }).candidateModels).toEqual(['saved-1', 'saved-2']);
+    });
+
+    test('dry-run 探测与常规/保存后刷新互不占用单飞槽位', async () => {
+        let releaseDryRun;
+        const dryRunGate = new Promise((resolve) => { releaseDryRun = resolve; });
+        const draftAdapter = { getNodeAvailableModels: jest.fn(() => dryRunGate) };
+        const liveAdapter = { getNodeAvailableModels: jest.fn().mockResolvedValue(['live-1', 'live-2']) };
+
+        // 在途 dry-run 探测不应阻塞或劫持随后保存触发的正式刷新
+        const probePromise = refreshNodeCapability('trae', { uuid: 'dry-isolation' }, {
+            intent: 'force',
+            reason: 'ui-detect',
+            dryRun: true,
+            adapter: draftAdapter
+        });
+
+        await syncSavedNodeCapability('trae', {
+            uuid: 'dry-isolation',
+            supportedModelsBaseline: ['live-1', 'live-2']
+        }, { waitForRefresh: true, adapter: liveAdapter });
+
+        expect(liveAdapter.getNodeAvailableModels).toHaveBeenCalledTimes(1);
+        expect(resolveNodeCapability('trae', { uuid: 'dry-isolation' }).candidateModels).toEqual(['live-1', 'live-2']);
+
+        releaseDryRun(['draft-only']);
+        const probeResult = await probePromise;
+        expect(probeResult?.models).toEqual(['draft-only']);
+        // dry-run 结束也不会覆盖线上缓存
+        expect(resolveNodeCapability('trae', { uuid: 'dry-isolation' }).candidateModels).toEqual(['live-1', 'live-2']);
+
+        // 反向：在途常规刷新存在时，dry-run 仍独立探测草稿配置而不复用在途 Promise
+        let releaseRegular;
+        const regularGate = new Promise((resolve) => { releaseRegular = resolve; });
+        const regularPromise = refreshNodeCapability('trae', { uuid: 'dry-isolation-rev' }, {
+            adapter: { getNodeAvailableModels: jest.fn(() => regularGate) }
+        });
+        const draftProbe = await refreshNodeCapability('trae', { uuid: 'dry-isolation-rev' }, {
+            intent: 'force',
+            reason: 'ui-detect',
+            dryRun: true,
+            adapter: { getNodeAvailableModels: jest.fn().mockResolvedValue(['draft-rev']) }
+        });
+        expect(draftProbe?.models).toEqual(['draft-rev']);
+        releaseRegular(['regular-rev']);
+        await regularPromise;
+        expect(resolveNodeCapability('trae', { uuid: 'dry-isolation-rev' }).candidateModels).toEqual(['regular-rev']);
+    });
+
+    test('syncSavedNodeCapability 从失败占位条目恢复时提升为 LIVE 并持久化新 baseline', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'model-capability-recover-'));
+        const filePath = path.join(dir, 'cache.json');
+        try {
+            const fileStore = new FileCapabilityStore(filePath);
+            setCapabilityStore(fileStore);
+
+            // 模拟冷启动失败后留下的空模型 persisted 占位条目
+            await refreshNodeCapability('trae', { uuid: 'recover-node' }, {
+                adapter: { getNodeAvailableModels: jest.fn().mockRejectedValue(new Error('network down')) }
+            });
+            expect(fileStore.getEntry('trae:recover-node')?.source).toBe(CAPABILITY_SOURCE.PERSISTED);
+            expect(fileStore.getEntry('trae:recover-node')?.models).toEqual([]);
+
+            // 用户点击刷新拿到 baseline 并保存（即使禁用状态不发起后台刷新，也应落盘）
+            await syncSavedNodeCapability('trae', {
+                uuid: 'recover-node',
+                isDisabled: true,
+                supportedModelsBaseline: ['rec-1', 'rec-2']
+            });
+
+            const aligned = resolveNodeCapability('trae', { uuid: 'recover-node' });
+            expect(aligned.source).toBe(CAPABILITY_SOURCE.LIVE);
+            expect(aligned.stale).toBe(true);
+            expect(aligned.candidateModels).toEqual(['rec-1', 'rec-2']);
+
+            const reloaded = new FileCapabilityStore(filePath);
+            expect(reloaded.getEntry('trae:recover-node')?.models).toEqual(['rec-1', 'rec-2']);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });

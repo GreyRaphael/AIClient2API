@@ -210,10 +210,14 @@ let capabilityStore: MemoryCapabilityStore | null = null;
 
 export function setCapabilityStore(store: MemoryCapabilityStore | null): void {
     capabilityStore = store;
+    inFlightRefreshes.clear();
+    refreshGenerations.clear();
 }
 
 export function resetCapabilityStore() {
     capabilityStore = null;
+    inFlightRefreshes.clear();
+    refreshGenerations.clear();
 }
 
 export function getCapabilityStore(): MemoryCapabilityStore {
@@ -478,6 +482,15 @@ function isBackgroundRefreshEnabled() {
 }
 
 const inFlightRefreshes = new Map<string, Promise<DynamicPayload | null>>();
+const refreshGenerations = new Map<string, number>();
+
+function bumpRefreshGeneration(key: string): number {
+    const next = (refreshGenerations.get(key) ?? 0) + 1;
+    refreshGenerations.set(key, next);
+    // 配置已保存变更：作废旧在途任务，避免后续强刷复用旧配置/旧 adapter 的 Promise
+    inFlightRefreshes.delete(key);
+    return next;
+}
 
 async function resolveAdapterForNode(providerType: string, nodeConfig: DynamicPayload, globalConfig: DynamicPayload | null): Promise<DynamicPayload> {
     const { getServiceAdapter } = await import('./adapter.ts');
@@ -554,9 +567,12 @@ export async function refreshNodeCapability(
     if (intent !== 'force' && existing?.nextRefreshAt && existing.nextRefreshAt > now) {
         return existing;
     }
-    if (inFlightRefreshes.has(key)) {
+    if (!dryRun && inFlightRefreshes.has(key)) {
         return inFlightRefreshes.get(key) ?? null;
     }
+
+    const myGeneration = refreshGenerations.get(key) ?? 0;
+    const isStaleRun = () => getCapabilityStore() !== store || (refreshGenerations.get(key) ?? 0) !== myGeneration;
 
     const refreshPromise = (async () => {
         try {
@@ -611,6 +627,10 @@ export async function refreshNodeCapability(
                 logger.debug(`[ModelCapability] ${key} dry-run probe: ${entry.models.length} models (${reason})`);
                 return entry;
             }
+            if (isStaleRun()) {
+                logger.debug(`[ModelCapability] ${key} discarded stale refresh result (${reason})`);
+                return getCapabilityStore().getEntry(key);
+            }
             store.setEntry(key, entry);
             await store.flush();
             logger.info(`[ModelCapability] ${key} refreshed: ${entry.models.length} models (${reason})`);
@@ -624,13 +644,33 @@ export async function refreshNodeCapability(
             }
             return entry;
         } catch (caught) { const error = caught as DynamicPayload;
-            const consecutiveFailures = (existing?.consecutiveFailures || 0) + 1;
+            if (dryRun) {
+                const probeError = {
+                    ...(existing || {
+                        providerType,
+                        uuid: nodeConfig.uuid || null,
+                        models: [],
+                        fetchedAt: 0,
+                        source: CAPABILITY_SOURCE.PERSISTED
+                    }),
+                    lastError: error.message || 'Unknown error'
+                };
+                logger.debug(`[ModelCapability] ${key} dry-run probe failed: ${probeError.lastError}`);
+                return probeError;
+            }
+            if (isStaleRun()) {
+                logger.debug(`[ModelCapability] ${key} ignored stale refresh error (${reason}): ${error.message || 'Unknown error'}`);
+                return getCapabilityStore().getEntry(key);
+            }
+            // 读取最新 store 条目再叠加失败元数据，避免旧快照覆盖并发写入的新 baseline
+            const latestExisting = store.getEntry(key) || existing;
+            const consecutiveFailures = (latestExisting?.consecutiveFailures || 0) + 1;
             const backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, consecutiveFailures - 1));
             // 关键：失败时**保留**已有的良好发现（models / fetchedAt / source 全部沿用），
             // 只叠加失败元数据。否则一次瞬时网络抖动就会把磁盘上正确的模型清单抹成空，
             // 导致该节点在 TTL 到期前一直被路由守卫拒绝。
             const failureEntry = {
-                ...(existing || {
+                ...(latestExisting || {
                     providerType,
                     uuid: nodeConfig.uuid || null,
                     models: [],
@@ -641,11 +681,6 @@ export async function refreshNodeCapability(
                 consecutiveFailures,
                 nextRefreshAt: Date.now() + backoffMs
             };
-            // 只读探测：把失败信息原样带回给调用方展示，但不污染线上缓存与健康状态。
-            if (dryRun) {
-                logger.debug(`[ModelCapability] ${key} dry-run probe failed: ${failureEntry.lastError}`);
-                return failureEntry;
-            }
             store.setEntry(key, failureEntry);
             logger.warn(`[ModelCapability] ${key} refresh failed (attempt ${consecutiveFailures}), next in ${Math.round(backoffMs / 1000)}s: ${failureEntry.lastError}`);
             const poolManager = getProviderPoolManager();
@@ -654,11 +689,15 @@ export async function refreshNodeCapability(
             }
             return failureEntry;
         } finally {
-            inFlightRefreshes.delete(key);
+            if (!dryRun && inFlightRefreshes.get(key) === refreshPromise) {
+                inFlightRefreshes.delete(key);
+            }
         }
     })();
 
-    inFlightRefreshes.set(key, refreshPromise);
+    if (!dryRun) {
+        inFlightRefreshes.set(key, refreshPromise);
+    }
     return refreshPromise;
 }
 
@@ -685,12 +724,14 @@ export async function syncSavedNodeCapability(
     if (!isDynamicProvider(providerType) && !usesManagedModelList(providerType)) return;
 
     const { globalConfig = CONFIG, adapter = null, waitForRefresh = false } = options;
+    const key = capabilityKey(providerType, nodeConfig);
+    // 节点配置已保存更新，递增代数并清理旧在途任务，确保后续强刷使用新配置且不被旧请求覆盖
+    bumpRefreshGeneration(key);
 
     const baselineModels = Array.isArray(nodeConfig.supportedModelsBaseline)
         ? normalizeModelIds(nodeConfig.supportedModelsBaseline)
         : [];
     if (baselineModels.length > 0) {
-        const key = capabilityKey(providerType, nodeConfig);
         const store = getCapabilityStore();
         const existing = store.getEntry(key);
         const existingModels = normalizeModelIds(existing?.models || []);
@@ -707,6 +748,14 @@ export async function syncSavedNodeCapability(
                     filteredMetadata[modelId] = metadata;
                 }
             }
+            const hasNewModelsWithoutMetadata = baselineModels.some(
+                (modelId) => !Object.hasOwn(filteredMetadata, modelId)
+            );
+            // 此前失败占位条目（models=[] 且 source='persisted'）被新 baseline 替换后应提升为 LIVE，
+            // 否则 MemoryCapabilityStore.toJSON() 会跳过持久化导致重启或失败后丢失新列表。
+            const source = existingModels.length > 0 && existing?.source
+                ? existing.source
+                : CAPABILITY_SOURCE.LIVE;
 
             store.setEntry(key, {
                 ...(existing || {}),
@@ -714,8 +763,8 @@ export async function syncSavedNodeCapability(
                 uuid: nodeConfig.uuid || null,
                 models: baselineModels,
                 modelMetadata: filteredMetadata,
-                fetchedAt: existing?.fetchedAt || 0,
-                source: existing?.source || CAPABILITY_SOURCE.LIVE,
+                fetchedAt: hasNewModelsWithoutMetadata ? 0 : (existing?.fetchedAt || 0),
+                source,
                 lastError: null,
                 consecutiveFailures: 0,
                 nextRefreshAt: 0

@@ -186,7 +186,7 @@ export interface StreamAbortScope extends Disposable {
     clientDisconnected: { value: boolean };
     /** 下游请求的 signal（若存在），供转换器/上层复用。 */
     clientSignal: AbortSignal | undefined;
-    /** 解绑本次注册的监听器（非首帧为 no-op，幂等）。 */
+    /** 解绑本次注册的信号及监听器（幂等；非首帧仅解绑信号监听，不移除首帧的 res 监听）。 */
     detach(): void;
 }
 
