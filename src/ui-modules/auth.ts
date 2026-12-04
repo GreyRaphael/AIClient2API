@@ -82,7 +82,10 @@ export async function validateCredentials(password: string | null | undefined): 
                 err ? reject(err) : resolve(key.toString('hex'))
             )
         );
-        return crypto.timingSafeEqual(Buffer.from(inputHash, 'hex'), Buffer.from(storedHash, 'hex'));
+        const a = Buffer.from(inputHash, 'hex');
+        const b = Buffer.from(storedHash, 'hex');
+        if (a.length !== b.length) return false;
+        return crypto.timingSafeEqual(a, b);
     }
 
     // 旧格式：明文（兼容迁移期，建议通过 UI 重新设置密码以升级为哈希格式）

@@ -22,12 +22,13 @@ import {
     handleViewConfigFile,
     handleDownloadConfigFile,
     handleDeleteConfigFile,
-    handleForceExpireConfig
+    handleForceExpireConfig,
+    handleDownloadAllConfigs
 } from '../src/ui-modules/upload-config-api.ts';
 
 /** 构造一个只记录 writeHead/end 的最小 ServerResponse。 */
 function createMockResponse() {
-    const captured = { statusCode: null, headers: null, body: null };
+    const captured = { statusCode: null, headers: null, body: null, rawBody: null };
     return {
         captured,
         writeHead(statusCode, headers) {
@@ -36,6 +37,7 @@ function createMockResponse() {
             return this;
         },
         end(chunk) {
+            captured.rawBody = chunk;
             if (typeof chunk === 'string') {
                 try {
                     captured.body = JSON.parse(chunk);
@@ -112,5 +114,45 @@ describe('upload-config: 机密文件不得经单文件端点外流', () => {
 
         expect(res.captured.statusCode).toBe(403);
         expect(fs.existsSync(secretPath)).toBe(true);
+    });
+
+    for (const sensitiveName of ['pwd', 'token-store.json', 'config.json', 'api-keys.db', 'api-keys.db-wal', 'api-keys.db-shm']) {
+        test(`单文件端点拒绝敏感文件 configs/${sensitiveName}`, async () => {
+            fs.writeFileSync(path.join(workDir, 'configs', sensitiveName), `secret-${sensitiveName}`);
+            for (const [, invoke] of endpoints) {
+                const res = createMockResponse();
+                await invoke(res, `configs/${sensitiveName}`, { REQUIRED_API_KEY: 'k' }, null);
+                expect(res.captured.statusCode).toBe(403);
+                expect(JSON.stringify(res.captured.body)).not.toContain(`secret-${sensitiveName}`);
+            }
+            expect(fs.existsSync(path.join(workDir, 'configs', sensitiveName))).toBe(true);
+        });
+    }
+
+    test('download-all 备份包排除运行期敏感文件且跳过外部符号链接', async () => {
+        fs.writeFileSync(path.join(workDir, 'configs', 'pwd'), 'secret-pwd-hash');
+        fs.writeFileSync(path.join(workDir, 'configs', 'token-store.json'), '{"tokens":{"tok123":{}}}');
+        fs.writeFileSync(path.join(workDir, 'configs', 'config.json'), '{"REQUIRED_API_KEY":"secret-k"}');
+        fs.writeFileSync(path.join(workDir, 'configs', 'api-keys.db'), 'secret-db-bytes');
+        fs.writeFileSync(path.join(workDir, 'configs', 'api-keys.db-wal'), 'secret-wal-bytes');
+        const outsideFile = path.join(workDir, 'outside.txt');
+        fs.writeFileSync(outsideFile, 'outside-secret');
+        fs.symlinkSync(outsideFile, path.join(workDir, 'configs', 'escape-link.json'));
+
+        const resLink = createMockResponse();
+        await handleViewConfigFile(resLink, 'configs/escape-link.json');
+        expect(resLink.captured.statusCode).toBe(403);
+
+        const resZip = createMockResponse();
+        await handleDownloadAllConfigs(resZip);
+        expect(resZip.captured.statusCode).toBe(200);
+        const zipStr = Buffer.from(resZip.captured.rawBody).toString('utf8');
+        expect(zipStr).toContain('ordinary-cred.json');
+        expect(zipStr).not.toContain('secret-pwd-hash');
+        expect(zipStr).not.toContain('tok123');
+        expect(zipStr).not.toContain('secret-k');
+        expect(zipStr).not.toContain('secret-db-bytes');
+        expect(zipStr).not.toContain('secret-wal-bytes');
+        expect(zipStr).not.toContain('outside-secret');
     });
 });

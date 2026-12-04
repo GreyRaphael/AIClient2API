@@ -226,7 +226,7 @@ async function _handleAddProvider(res: ServerResponse, currentConfig: GlobalConf
             action: 'add',
             filePath,
             providerType,
-            providerConfig: sanitizeProviderData(filteredConfig),
+            providerConfig: sanitizeProviderData(filteredConfig, true),
             timestamp: new Date().toISOString()
         });
 
@@ -278,7 +278,7 @@ export async function handleUpdateProvider(req: IncomingMessage, res: ServerResp
             action: 'update',
             filePath: saved.filePath,
             providerType,
-            providerConfig: sanitizeProviderData(saved.updatedProvider),
+            providerConfig: sanitizeProviderData(saved.updatedProvider, true),
             timestamp: new Date().toISOString()
         });
 
@@ -393,14 +393,14 @@ async function _handleDeleteProvider(res: ServerResponse, currentConfig: GlobalC
             action: 'delete',
             filePath,
             providerType,
-            providerConfig: sanitizeProviderData(deletedProvider),
+            providerConfig: sanitizeProviderData(deletedProvider, true),
             timestamp: new Date().toISOString()
         });
 
         return sendJson(res, 200, {
             success: true,
             message: 'Provider deleted successfully',
-            deletedProvider: sanitizeProviderData(deletedProvider)
+            deletedProvider: sanitizeProviderData(deletedProvider, true)
         });
     } catch (error: unknown) {
         return sendOperationError(res, 500, error);
@@ -448,14 +448,14 @@ async function _handleDisableEnableProvider(res: ServerResponse, currentConfig: 
             action,
             filePath,
             providerType,
-            providerConfig: sanitizeProviderData(provider),
+            providerConfig: sanitizeProviderData(provider, true),
             timestamp: new Date().toISOString()
         });
 
         return sendJson(res, 200, {
             success: true,
             message: `Provider ${action}d successfully`,
-            provider: sanitizeProviderData(provider)
+            provider: sanitizeProviderData(provider, true)
         });
     } catch (error: unknown) {
         return sendOperationError(res, 500, error);
@@ -710,109 +710,116 @@ export async function handleQuickLinkProvider(req: IncomingMessage, res: ServerR
             return sendJsonError(res, 400, 'filePath or filePaths is required');
         }
 
-        const poolsFilePath = providerPoolsPath(currentConfig);
-        let providerPools: ProviderPools = {};
-        if (existsSync(poolsFilePath)) {
-            try {
-                providerPools = JSON.parse(readFileSync(poolsFilePath, 'utf-8')) as ProviderPools;
-            } catch (readError: unknown) {
-                logger.warn('[UI API] Failed to read existing provider pools:', getErrorMessage(readError));
-            }
-        }
-
-        const results: Array<Record<string, unknown>> = [];
-        const linkedProviders: Array<{ providerType: string; provider: ProviderConfig }> = [];
-
-        for (const currentFilePath of pathsToLink) {
-            const normalizedPath = currentFilePath.replace(/\\/g, '/').toLowerCase();
-            const providerMapping = detectProviderFromPath(normalizedPath);
-
-            if (!providerMapping) {
-                results.push({
-                    filePath: currentFilePath,
-                    success: false,
-                    error: 'Unable to identify provider type for config file'
-                });
-                continue;
-            }
-
-            const { providerType, credPathKey, defaultCheckModel, displayName, urlKeys } = providerMapping;
-            if (!credPathKey || !defaultCheckModel) {
-                results.push({
-                    filePath: currentFilePath,
-                    success: false,
-                    error: 'Provider mapping is missing credential path key or health check model'
-                });
-                continue;
-            }
-
-            if (!providerPools[providerType]) {
-                providerPools[providerType] = [];
-            }
-
-            const normalizedForComparison = currentFilePath.replace(/\\/g, '/');
-            const isAlreadyLinked = providerPools[providerType].some((p) => {
-                const existingPath = p[credPathKey];
-                if (typeof existingPath !== 'string' || !existingPath) return false;
-                const normalizedExistingPath = existingPath.replace(/\\/g, '/');
-                return normalizedExistingPath === normalizedForComparison ||
-                    normalizedExistingPath === './' + normalizedForComparison ||
-                    './' + normalizedExistingPath === normalizedForComparison;
-            });
-
-            if (isAlreadyLinked) {
-                results.push({
-                    filePath: currentFilePath,
-                    success: false,
-                    error: 'This config file is already linked',
-                    providerType
-                });
-                continue;
-            }
-
-            const newProvider = createProviderConfig({
-                credPathKey,
-                credPath: formatSystemPath(currentFilePath),
-                defaultCheckModel,
-                needsProjectId: providerMapping.needsProjectId,
-                urlKeys
-            });
-
-            providerPools[providerType].push(newProvider);
-            linkedProviders.push({ providerType, provider: newProvider });
-
-            results.push({
-                filePath: currentFilePath,
-                success: true,
-                providerType,
-                displayName,
-                provider: newProvider
-            });
-
-            logger.info(`[UI API] Quick linked config: ${currentFilePath} -> ${providerType}`);
-        }
-
-        const successCount = results.filter((r) => r.success).length;
-        if (successCount > 0) {
-            await withProviderPoolsLock(currentConfig, async (lockedPoolsPath) => {
-                await atomicWriteFile(lockedPoolsPath, JSON.stringify(providerPools, null, 2), 'utf-8');
-                return lockedPoolsPath;
-            });
-
-            if (providerPoolManager) {
-                providerPoolManager.providerPools = providerPools;
-                providerPoolManager.initializeProviderStatus(true);
-
-                const uniqueTypes = [...new Set(linkedProviders.map((lp) => lp.providerType))];
-                for (const type of uniqueTypes) {
-                    providerPoolManager.resetAllHealthInType(type);
+        const { poolsFilePath, results, linkedProviders, successCount } = await withProviderPoolsLock(currentConfig, async (lockedPoolsPath) => {
+            let providerPools: ProviderPools = {};
+            if (existsSync(lockedPoolsPath)) {
+                try {
+                    providerPools = JSON.parse(readFileSync(lockedPoolsPath, 'utf-8')) as ProviderPools;
+                } catch (readError: unknown) {
+                    logger.warn('[UI API] Failed to read existing provider pools:', getErrorMessage(readError));
                 }
             }
 
-            if (currentConfig) {
-                currentConfig.providerPools = providerPools;
+            const linkResults: Array<Record<string, unknown>> = [];
+            const addedProviders: Array<{ providerType: string; provider: ProviderConfig }> = [];
+
+            for (const currentFilePath of pathsToLink) {
+                const normalizedPath = currentFilePath.replace(/\\/g, '/').toLowerCase();
+                const providerMapping = detectProviderFromPath(normalizedPath);
+
+                if (!providerMapping) {
+                    linkResults.push({
+                        filePath: currentFilePath,
+                        success: false,
+                        error: 'Unable to identify provider type for config file'
+                    });
+                    continue;
+                }
+
+                const { providerType, credPathKey, defaultCheckModel, displayName, urlKeys } = providerMapping;
+                if (!credPathKey || !defaultCheckModel) {
+                    linkResults.push({
+                        filePath: currentFilePath,
+                        success: false,
+                        error: 'Provider mapping is missing credential path key or health check model'
+                    });
+                    continue;
+                }
+
+                if (!providerPools[providerType]) {
+                    providerPools[providerType] = [];
+                }
+
+                const normalizedForComparison = currentFilePath.replace(/\\/g, '/');
+                const isAlreadyLinked = providerPools[providerType].some((p) => {
+                    const existingPath = p[credPathKey];
+                    if (typeof existingPath !== 'string' || !existingPath) return false;
+                    const normalizedExistingPath = existingPath.replace(/\\/g, '/');
+                    return normalizedExistingPath === normalizedForComparison ||
+                        normalizedExistingPath === './' + normalizedForComparison ||
+                        './' + normalizedExistingPath === normalizedForComparison;
+                });
+
+                if (isAlreadyLinked) {
+                    linkResults.push({
+                        filePath: currentFilePath,
+                        success: false,
+                        error: 'This config file is already linked',
+                        providerType
+                    });
+                    continue;
+                }
+
+                const newProvider = createProviderConfig({
+                    credPathKey,
+                    credPath: formatSystemPath(currentFilePath),
+                    defaultCheckModel,
+                    needsProjectId: providerMapping.needsProjectId,
+                    urlKeys
+                });
+
+                providerPools[providerType].push(newProvider);
+                addedProviders.push({ providerType, provider: newProvider });
+
+                linkResults.push({
+                    filePath: currentFilePath,
+                    success: true,
+                    providerType,
+                    displayName,
+                    provider: sanitizeProviderData(newProvider, true)
+                });
+
+                logger.info(`[UI API] Quick linked config: ${currentFilePath} -> ${providerType}`);
             }
 
+            const okCount = linkResults.filter((r) => r.success).length;
+            if (okCount > 0) {
+                await atomicWriteFile(lockedPoolsPath, JSON.stringify(providerPools, null, 2), 'utf-8');
+
+                if (providerPoolManager) {
+                    providerPoolManager.providerPools = providerPools;
+                    providerPoolManager.initializeProviderStatus(true);
+
+                    const uniqueTypes = [...new Set(addedProviders.map((lp) => lp.providerType))];
+                    for (const type of uniqueTypes) {
+                        providerPoolManager.resetAllHealthInType(type);
+                    }
+                }
+
+                if (currentConfig) {
+                    currentConfig.providerPools = providerPools;
+                }
+            }
+
+            return {
+                poolsFilePath: lockedPoolsPath,
+                results: linkResults,
+                linkedProviders: addedProviders,
+                successCount: okCount
+            };
+        });
+
+        if (successCount > 0) {
             broadcastEvent('config_update', {
                 action: 'quick_link_batch',
                 filePath: poolsFilePath,
@@ -824,7 +831,7 @@ export async function handleQuickLinkProvider(req: IncomingMessage, res: ServerR
                 broadcastEvent('provider_update', {
                     action: 'add',
                     providerType,
-                    providerConfig: provider,
+                    providerConfig: sanitizeProviderData(provider, true),
                     timestamp: new Date().toISOString()
                 });
             }
@@ -894,7 +901,7 @@ async function _handleRefreshProviderUuid(res: ServerResponse, currentConfig: Gl
             message: 'UUID refreshed successfully',
             oldUuid,
             newUuid,
-            provider: sanitizeProviderData(providerPools[providerType][providerIndex])
+            provider: sanitizeProviderData(providerPools[providerType][providerIndex], true)
         });
     } catch (error: unknown) {
         return sendOperationError(res, 500, error);

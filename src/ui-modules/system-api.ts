@@ -52,12 +52,30 @@ export async function handleDownloadTodayLog(res: ServerResponse): Promise<boole
         }
 
         const fileName = path.basename(logger.currentLogFile);
+        const readStream = createReadStream(logger.currentLogFile);
+        let cleaned = false;
+        const cleanup = (): void => {
+            if (cleaned) return;
+            cleaned = true;
+            if (!readStream.destroyed) readStream.destroy();
+        };
+
+        res.on('close', cleanup);
+        readStream.on('error', (err: Error) => {
+            logger.error('[UI API] Log download stream error:', err);
+            cleanup();
+            if (!res.headersSent) {
+                sendOperationError(res, 500, err, 'Failed to download log: ');
+            } else if (!res.destroyed) {
+                res.destroy(err);
+            }
+        });
+
         res.writeHead(200, {
             'Content-Type': 'text/plain',
             'Content-Disposition': `attachment; filename="${fileName}"`
         });
 
-        const readStream = createReadStream(logger.currentLogFile);
         readStream.pipe(res);
         return true;
     } catch (error) {

@@ -150,7 +150,8 @@ export async function resolveEmptyUpstreamResponseRetry(
     attemptsMade: number,
     logPrefix: string,
     providerLabel = 'Upstream',
-    startedAt = Date.now()
+    startedAt = Date.now(),
+    abortCheck?: { clientDisconnected?: { value: boolean }; signal?: AbortSignal }
 ): Promise<EmptyRetryOutcome> {
     const emptyRetryMax = CONFIG?.EMPTY_RESPONSE_MAX_RETRIES ?? 5;
     const emptyRetryDelayMs = CONFIG?.EMPTY_RESPONSE_RETRY_DELAY_MS ?? 500;
@@ -173,13 +174,18 @@ export async function resolveEmptyUpstreamResponseRetry(
     if (emptyRetryDelayMs > 0) {
         await sleep(emptyRetryDelayMs);
     }
+    if (abortCheck?.clientDisconnected?.value || abortCheck?.signal?.aborted) {
+        logger.info(`${logPrefix} Client disconnected during empty-response backoff; aborting retry.`);
+        return { retry: false };
+    }
 
     try {
         // 动态导入以避免循环依赖
         const { getApiServiceWithFallback } = await import('../../services/service-manager.ts');
         const result = await getApiServiceWithFallback(CONFIG, model, {
             acquireSlot: true,
-            allowUnselectedModel: Boolean(CONFIG.customConfig)
+            allowUnselectedModel: Boolean(CONFIG.customConfig),
+            ...(CONFIG.customConfig ? { customModelConfig: CONFIG.customConfig } : {})
         });
 
         if (result && result.service) {
@@ -209,13 +215,19 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
         customName,
         retryContext
     } = context;
+    // requestedModel 保留进入本帧时的模型（降级前），用于空响应/切号重试查池；
     // model 可能被上游回退改写（见下方 Antigravity 自动降级同步），故必须是 let。
+    const requestedModel = context.model;
     let model = context.model;
     // 重试上下文：包含 CONFIG 和重试计数
     // maxRetries: 凭证切换最大次数（跨凭证），默认 5 次
     const maxRetries = retryContext?.maxRetries ?? 5;
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG || {};
+    if (CONFIG && typeof CONFIG === 'object') {
+        CONFIG._resolvedProvider = toProvider;
+        CONFIG._resolvedModel = model;
+    }
     const responseRequestId = retryContext?.requestId || null;
     const isRetry = currentRetry > 0 || (retryContext?.emptyResponseRetry ?? 0) > 0;
 
@@ -249,6 +261,9 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
         // 这确保了后续的监控钩子和统计插件记录的是实际使用的模型
         if (requestBody.model && requestBody.model !== model) {
             model = requestBody.model;
+            if (CONFIG && typeof CONFIG === 'object') {
+                CONFIG._resolvedModel = model;
+            }
         }
 
         // 上游以 HTTP 200 返回错误体（如 { error: {...} }）时，必须作为错误响应处理，
@@ -304,8 +319,13 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
         }
 
         //logger.info(`[Response] Sending response to client: ${JSON.stringify(clientResponse)}`);
+        abortScope.detach();
         await handleUnifiedResponse(res, JSON.stringify(clientResponse), false);
-        await logConversation('output', responseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+        if (CONFIG._deferOutputLog) {
+            CONFIG._outputLogText = responseText;
+        } else {
+            await logConversation('output', responseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+        }
         // fs.writeFile('oldResponse'+Date.now()+'.json', JSON.stringify(clientResponse));
         CONFIG._requestFailed = false;
         
@@ -319,6 +339,7 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
         }
     } catch (error) {
         logger.error('\n[Server] Error during unary processing:', (error as PipelineError).stack);
+        const retryModel = (typeof CONFIG._requestedRoutingModel === 'string' && CONFIG._requestedRoutingModel) || requestedModel;
 
         // 上游空响应（无文本/工具调用/思考内容）：使用独立的小额重试预算，
         // 不占用凭证切换预算（CREDENTIAL_SWITCH_MAX_RETRIES），重试沿用同一份 requestBody，
@@ -329,10 +350,27 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
             releaseCurrentSlot();
             const attemptsMade = retryContext?.emptyResponseRetry ?? 0;
             const emptyResponseStartedAt = retryContext?.emptyResponseStartedAt ?? Date.now();
-            const outcome = await resolveEmptyUpstreamResponseRetry(CONFIG, model, attemptsMade, '[Unary Retry]', toProvider, emptyResponseStartedAt);
+            const outcome = await resolveEmptyUpstreamResponseRetry(
+                CONFIG,
+                retryModel,
+                attemptsMade,
+                '[Unary Retry]',
+                toProvider,
+                emptyResponseStartedAt,
+                { clientDisconnected: abortScope.clientDisconnected, signal: combinedSignal }
+            );
+            if (abortScope.clientDisconnected.value || combinedSignal.aborted) {
+                CONFIG._requestFailed = true;
+                return;
+            }
 
             if (outcome.retry && outcome.result) {
                 const { result, emptyResponseRetry } = outcome;
+                const nextProvider = result.actualProviderType || toProvider;
+                const nextModel = result.actualModel || requestedModel;
+                const nextRequestBody = (nextProvider !== toProvider && typeof CONFIG._rebuildRequestBody === 'function')
+                    ? CONFIG._rebuildRequestBody(nextProvider, nextModel)
+                    : requestBody;
                 const newRetryContext = {
                     ...(retryContext || {}),
                     CONFIG,
@@ -347,8 +385,9 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
                 return await handleUnaryRequest({
                     ...context,
                     service: result.service,
-                    model: result.actualModel || model,
-                    toProvider: result.actualProviderType || toProvider,
+                    model: nextModel,
+                    requestBody: nextRequestBody,
+                    toProvider: nextProvider,
                     pooluuid: result.uuid,
                     customName: result.serviceConfig?.customName || customName,
                     retryContext: newRetryContext
@@ -363,6 +402,7 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
             const giveUpError = new Error(`${toProvider} upstream returned an empty response ${unaryGiveUpReason}. Please try again, or /clear your session if this keeps happening.`);
             giveUpError.status = 502;
             const errorResponse = createErrorResponse(giveUpError, fromProvider);
+            abortScope.detach();
             await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, 502);
             return;
         }
@@ -385,19 +425,30 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
             const randomDelay = Math.floor(Math.random() * 10000); // 0-10000毫秒
             logger.info(`[Unary Retry] Credential marked unhealthy. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
             await sleep(randomDelay);
+            if (abortScope.clientDisconnected.value || combinedSignal.aborted) {
+                CONFIG._requestFailed = true;
+                logger.info('[Unary Retry] Client disconnected during retry backoff; aborting retry.');
+                return;
+            }
             
             try {
                 // 动态导入以避免循环依赖
                 const { getApiServiceWithFallback } = await import('../../services/service-manager.ts');
                 // 使用 acquireSlot: true 以占用新凭证的并发插槽
-                const result = await getApiServiceWithFallback(CONFIG, model, {
+                const result = await getApiServiceWithFallback(CONFIG, retryModel, {
                     acquireSlot: true,
-                    allowUnselectedModel: Boolean(CONFIG.customConfig)
+                    allowUnselectedModel: Boolean(CONFIG.customConfig),
+                    ...(CONFIG.customConfig ? { customModelConfig: CONFIG.customConfig } : {})
                 });
 
                 if (result && result.service && result.uuid !== pooluuid) {
                     logger.info(`[Unary Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
                     
+                    const nextProvider = result.actualProviderType || toProvider;
+                    const nextModel = result.actualModel || requestedModel;
+                    const nextRequestBody = (nextProvider !== toProvider && typeof CONFIG._rebuildRequestBody === 'function')
+                        ? CONFIG._rebuildRequestBody(nextProvider, nextModel)
+                        : requestBody;
                     // 使用新服务重试
                     const newRetryContext = {
                         ...(retryContext || {}),
@@ -412,8 +463,9 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
                     return await handleUnaryRequest({
                         ...context,
                         service: result.service,
-                        model: result.actualModel || model,
-                        toProvider: result.actualProviderType || toProvider,
+                        model: nextModel,
+                        requestBody: nextRequestBody,
+                        toProvider: nextProvider,
                         pooluuid: result.uuid ?? null,
                         customName: result.serviceConfig?.customName || customName,
                         retryContext: newRetryContext
@@ -437,6 +489,7 @@ export async function handleUnaryRequest(context: RequestHandlerContext) {
         // 使用新方法创建符合 fromProvider 格式的错误响应
         const errorResponse = createErrorResponse(error as PipelineError, fromProvider);
         const statusCode = resolveErrorStatusCode(error as PipelineError);
+        abortScope.detach();
         await handleUnifiedResponse(res, JSON.stringify(errorResponse), false, statusCode);
     } finally {
         // 请求级状态治理：非流式响应在最外层帧结束后释放 custom tool 登记。

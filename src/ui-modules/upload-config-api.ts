@@ -2,7 +2,7 @@ import type { ServerResponse } from 'node:http';
 import type { ProviderPoolManager } from '../providers/provider-pool-manager.ts';
 
 
-import { existsSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
 import logger from '../utils/logger.ts';
 import { promises as fs } from 'fs';
 import path from 'path';
@@ -16,7 +16,29 @@ import type { DynamicPayload } from '../../types/dynamic-payload.js';
  * 备份打包时必须排除的文件名：管理凭据等运行期机密绝不能随备份 zip 外流。
  * 目前只有 master 管理端口的 Bearer secret（configs/.master_secret）。
  */
-const BACKUP_EXCLUDED_FILENAMES = new Set(['.master_secret']);
+const BACKUP_EXCLUDED_FILENAMES = new Set([
+    '.master_secret',
+    'pwd',
+    'token-store.json',
+    'config.json',
+    'api-keys.db',
+    'api-keys.db-wal',
+    'api-keys.db-shm'
+]);
+
+function isExcludedConfigFilename(filename: string): boolean {
+    return BACKUP_EXCLUDED_FILENAMES.has(filename) || filename.startsWith('api-keys.db');
+}
+
+function isInsideRealConfigsDir(targetPath: string, configsDir: string): boolean {
+    try {
+        const realConfigs = realpathSync(configsDir);
+        const realTarget = realpathSync(targetPath);
+        return realTarget === realConfigs || realTarget.startsWith(realConfigs + path.sep);
+    } catch {
+        return false;
+    }
+}
 
 /**
  * 校验目标路径落在 configs/ 内，且不是被排除的机密文件。
@@ -28,13 +50,17 @@ const BACKUP_EXCLUDED_FILENAMES = new Set(['.master_secret']);
  * @returns denied: 拒绝原因（null 表示允许）；relativePath: 相对 cwd 的路径，供调用方复用
  */
 function checkConfigPath(fullPath: string, action: string): { denied: string | null; relativePath: string } {
+    const configsDir = path.join(process.cwd(), 'configs');
     const relativePath = path.relative(process.cwd(), fullPath);
     const allowedDirs = ['configs'];
     const isAllowed = allowedDirs.some((dir: string) => relativePath.startsWith(dir + path.sep) || relativePath === dir);
     if (!isAllowed) {
         return { denied: `Access denied: can only ${action} files in configs directory`, relativePath };
     }
-    if (BACKUP_EXCLUDED_FILENAMES.has(path.basename(fullPath))) {
+    if (existsSync(fullPath) && !isInsideRealConfigsDir(fullPath, configsDir)) {
+        return { denied: `Access denied: can only ${action} files in configs directory`, relativePath };
+    }
+    if (isExcludedConfigFilename(path.basename(fullPath))) {
         return { denied: `Access denied: ${action} of reserved config files is not allowed`, relativePath };
     }
     return { denied: null, relativePath };
@@ -166,10 +192,11 @@ export async function handleDownloadAllConfigs(res: ServerResponse): Promise<boo
         const addDirectoryToZip = async (dirPath: string, zipPath = ''): Promise<void> => {
             const items = await fs.readdir(dirPath, { withFileTypes: true });
             for (const item of items) {
-                // 排除管理凭据等机密文件，避免备份包携带 master token
-                if (BACKUP_EXCLUDED_FILENAMES.has(item.name)) continue;
+                // 排除管理凭据等机密文件，避免备份包携带敏感配置与密钥库
+                if (isExcludedConfigFilename(item.name) || item.isSymbolicLink()) continue;
 
                 const fullPath = path.join(dirPath, item.name);
+                if (!isInsideRealConfigsDir(fullPath, configsPath)) continue;
                 const itemZipPath = zipPath ? path.join(zipPath, item.name) : item.name;
 
                 if (item.isFile()) {

@@ -69,6 +69,7 @@ export function createPlan(options: CreatePlanOptions): KeyPlan {
     const start = new Date(now);
     const validUntil = computeValidUntil(start, cycleId);
 
+    const parsedCap = dailyTokenCap === null || dailyTokenCap === undefined ? null : Number(dailyTokenCap);
     return {
         packId: pack.id,
         packLabel: pack.label,
@@ -78,9 +79,7 @@ export function createPlan(options: CreatePlanOptions): KeyPlan {
         tokenReserved: 0,
         validFrom: start.toISOString(),
         validUntil: validUntil.toISOString(),
-        dailyTokenCap: dailyTokenCap === null || dailyTokenCap === undefined
-            ? null
-            : Math.max(0, Number(dailyTokenCap) || 0),
+        dailyTokenCap: parsedCap !== null && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null,
         todayTokenUsed: 0,
         lastDailyReset: toDateKey(start)
     };
@@ -99,6 +98,8 @@ export function normalizePlan(plan: unknown): KeyPlan | null {
     const quota = num(record.tokenQuota);
     if (quota <= 0) return null;
 
+    const rawCap = record.dailyTokenCap === null || record.dailyTokenCap === undefined ? 0 : num(record.dailyTokenCap);
+
     return {
         packId: String(record.packId || 'custom'),
         packLabel: String(record.packLabel || record.packId || '自定义'),
@@ -108,7 +109,7 @@ export function normalizePlan(plan: unknown): KeyPlan | null {
         tokenReserved: num(record.tokenReserved),
         validFrom: typeof record.validFrom === 'string' ? record.validFrom : null,
         validUntil: typeof record.validUntil === 'string' ? record.validUntil : null,
-        dailyTokenCap: record.dailyTokenCap === null || record.dailyTokenCap === undefined ? null : num(record.dailyTokenCap),
+        dailyTokenCap: rawCap > 0 ? rawCap : null,
         todayTokenUsed: num(record.todayTokenUsed),
         lastDailyReset: typeof record.lastDailyReset === 'string' ? record.lastDailyReset : null
     };

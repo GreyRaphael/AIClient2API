@@ -262,7 +262,19 @@ export async function handleApiKeyManagementRoutes(
             const keyId = typeof body?.keyId === 'string' ? body.keyId : '';
             const packId = typeof body?.packId === 'string' ? body.packId : '';
             const cycleId = typeof body?.cycleId === 'string' ? body.cycleId : '';
-            const dailyTokenCap = body?.dailyTokenCap !== undefined ? Number(body.dailyTokenCap) : null;
+            const rawCap = body?.dailyTokenCap;
+            let dailyTokenCap: number | null = null;
+            if (rawCap !== undefined && rawCap !== null && rawCap !== '') {
+                const parsed = Number(rawCap);
+                if (!Number.isFinite(parsed) || parsed <= 0) {
+                    sendJson(res, 400, {
+                        success: false,
+                        error: { message: 'dailyTokenCap 必须是大于 0 的数字' }
+                    });
+                    return true;
+                }
+                dailyTokenCap = parsed;
+            }
 
             if (!keyId || !packId || !cycleId) {
                 sendJson(res, 400, {
@@ -365,10 +377,12 @@ export async function handleApiKeyManagementRoutes(
             // 若同时提交了初始套餐，直接为新 Key 绑定套餐
             if (body?.packId && body?.cycleId) {
                 try {
+                    const rawCap = body.dailyTokenCap;
+                    const parsedCap = rawCap !== undefined && rawCap !== null && rawCap !== '' ? Number(rawCap) : null;
                     const plan = await setKeyPlan(keyData.id, {
                         packId: String(body.packId),
                         cycleId: String(body.cycleId),
-                        dailyTokenCap: body.dailyTokenCap ? Number(body.dailyTokenCap) : null
+                        dailyTokenCap: parsedCap !== null && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : null
                     });
                     keyData.plan = plan;
                 } catch (planErr) {

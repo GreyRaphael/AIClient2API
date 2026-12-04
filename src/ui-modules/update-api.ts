@@ -19,6 +19,10 @@ import type { DynamicPayload } from '../../types/dynamic-payload.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
+const EXEC_TIMEOUT_MS = 60_000;
+const NPM_INSTALL_TIMEOUT_MS = 120_000;
+const TARBALL_DOWNLOAD_TIMEOUT_MS = 60_000;
+let updateInProgress = false;
 export const DEFAULT_GITHUB_REPO = 'GreyRaphael/AIClient2API';
 
 /**
@@ -280,7 +284,7 @@ export async function checkForUpdates(): Promise<DynamicPayload> {
     // 检查是否在 git 仓库中
     let isGitRepo = false;
     try {
-        await execAsync('git rev-parse --git-dir');
+        await execAsync('git rev-parse --git-dir', { timeout: EXEC_TIMEOUT_MS });
         isGitRepo = true;
     } catch {
         isGitRepo = false;
@@ -299,7 +303,7 @@ export async function checkForUpdates(): Promise<DynamicPayload> {
         // 优先从 origin 远端查询实际存在的 tags，避免被本地 upstream 缓存污染
         try {
             logger.info(`[Update] Checking remote tags from git origin (${targetRepo})...`);
-            const { stdout: lsRemoteOutput } = await execAsync('git ls-remote --tags origin');
+            const { stdout: lsRemoteOutput } = await execAsync('git ls-remote --tags origin', { timeout: EXEC_TIMEOUT_MS });
             const originTags = Array.from(new Set(
                 lsRemoteOutput.split('\n')
                     .map((line: string) => {
@@ -318,7 +322,7 @@ export async function checkForUpdates(): Promise<DynamicPayload> {
 
             // 同步尝试拉取 origin 上的 tags（加 --force 避免 tag 冲突报错）
             try {
-                await execAsync('git fetch origin --tags --force');
+                await execAsync('git fetch origin --tags --force', { timeout: EXEC_TIMEOUT_MS });
             } catch (caught) { const fetchErr = caught as DynamicPayload;
                 logger.warn('[Update] Failed to fetch tags from origin:', fetchErr.message);
             }
@@ -329,7 +333,7 @@ export async function checkForUpdates(): Promise<DynamicPayload> {
         // 如果 git ls-remote 未能获取到，回退尝试本地 tag
         if (!latestTag) {
             try {
-                const { stdout } = await execAsync('git tag --sort=-v:refname');
+                const { stdout } = await execAsync('git tag --sort=-v:refname', { timeout: EXEC_TIMEOUT_MS });
                 const tags = stdout.trim().split('\n').filter(isValidVersionTag);
                 if (tags.length > 0) {
                     availableVersions = tags.slice(0, 10);
@@ -391,127 +395,137 @@ export async function performUpdate(targetTag: string | null = null): Promise<Dy
     // checkout/install work so an update cannot brick the service.
     assertNativeTypeScriptSupport();
 
+    if (updateInProgress) {
+        throw new Error('Update is already in progress');
+    }
+
     if (targetTag !== null) {
         if (!isValidVersionTag(targetTag)) {
             throw new Error('Invalid version tag format');
         }
     }
-    // 首先检查是否有更新
-    const updateInfo = await checkForUpdates();
 
-    if (updateInfo.error) {
-        throw new Error(updateInfo.error);
-    }
-
-    // 如果未提供 targetTag，使用最新版本
-    const latestTag = updateInfo.latestVersion;
-    const finalTag = targetTag || latestTag;
-    if (!isValidVersionTag(finalTag)) {
-        throw new Error('Invalid version tag format');
-    }
-
-    // 如果是更新到最新版本，且当前已是最新版本
-    if (!targetTag && !updateInfo.hasUpdate) {
-        return {
-            success: true,
-            message: 'Already at the latest version',
-            localVersion: updateInfo.localVersion,
-            latestVersion: updateInfo.latestVersion,
-            updated: false
-        };
-    }
-
-    // 如果指定了 tag，但与本地版本相同
-    if (targetTag && (targetTag === updateInfo.localVersion || targetTag === `v${updateInfo.localVersion}`)) {
-        return {
-            success: true,
-            message: `Already at version ${targetTag}`,
-            localVersion: updateInfo.localVersion,
-            latestVersion: updateInfo.latestVersion,
-            updated: false
-        };
-    }
-
-    // 检查更新方式 - 如果是通过 GitHub API 获取的版本信息，说明不在 Git 仓库中
-    if (updateInfo.updateMethod === 'github_api') {
-        // Docker/非 Git 环境，通过下载 tarball 更新
-        logger.info(`[Update] Running in Docker/non-Git environment, will download and extract tarball for ${finalTag}`);
-        return await performTarballUpdate(updateInfo.localVersion, finalTag);
-    }
-
-    logger.info(`[Update] Starting update to ${finalTag}...`);
-
-    // 检查是否有未提交的更改
+    updateInProgress = true;
     try {
-        const { stdout: statusOutput } = await execAsync('git status --porcelain');
-        if (statusOutput.trim()) {
-            // 有未提交的更改，先 stash
-            logger.info('[Update] Stashing local changes...');
-            await execAsync('git stash');
+        // 首先检查是否有更新
+        const updateInfo = await checkForUpdates();
+
+        if (updateInfo.error) {
+            throw new Error(updateInfo.error);
         }
-    } catch (caught) { const error = caught as DynamicPayload;
-        logger.warn('[Update] Failed to check git status:', error.message);
-    }
 
-    // 执行 checkout 到目标 tag
-    try {
-        logger.info(`[Update] Fetching tag ${finalTag} from origin...`);
+        // 如果未提供 targetTag，使用最新版本
+        const latestTag = updateInfo.latestVersion;
+        const finalTag = targetTag || latestTag;
+        if (!isValidVersionTag(finalTag)) {
+            throw new Error('Invalid version tag format');
+        }
+
+        // 如果是更新到最新版本，且当前已是最新版本
+        if (!targetTag && !updateInfo.hasUpdate) {
+            return {
+                success: true,
+                message: 'Already at the latest version',
+                localVersion: updateInfo.localVersion,
+                latestVersion: updateInfo.latestVersion,
+                updated: false
+            };
+        }
+
+        // 如果指定了 tag，但与本地版本相同
+        if (targetTag && (targetTag === updateInfo.localVersion || targetTag === `v${updateInfo.localVersion}`)) {
+            return {
+                success: true,
+                message: `Already at version ${targetTag}`,
+                localVersion: updateInfo.localVersion,
+                latestVersion: updateInfo.latestVersion,
+                updated: false
+            };
+        }
+
+        // 检查更新方式 - 如果是通过 GitHub API 获取的版本信息，说明不在 Git 仓库中
+        if (updateInfo.updateMethod === 'github_api') {
+            // Docker/非 Git 环境，通过下载 tarball 更新
+            logger.info(`[Update] Running in Docker/non-Git environment, will download and extract tarball for ${finalTag}`);
+            return await performTarballUpdate(updateInfo.localVersion, finalTag);
+        }
+
+        logger.info(`[Update] Starting update to ${finalTag}...`);
+
+        // 检查是否有未提交的更改
         try {
-            await execAsync(`git fetch origin tag ${finalTag} --force`);
-        } catch (caught) { const fetchErr = caught as DynamicPayload;
-            logger.warn(`[Update] Failed to fetch tag ${finalTag} from origin: ${fetchErr.message}`);
-        }
-        logger.info(`[Update] Checking out to ${finalTag}...`);
-        await execFileAsync('git', ['checkout', finalTag]);
-    } catch (caught) { const error = caught as DynamicPayload;
-        logger.error('[Update] Failed to checkout:', error.message);
-        throw new Error(`Failed to switch to version ${finalTag}: ` + error.message);
-    }
-
-    // 更新 VERSION 文件（如果 tag 和 VERSION 文件不同步）
-    const versionFilePath = path.join(process.cwd(), 'VERSION');
-    try {
-        const newVersion = finalTag.replace(/^v/, '');
-        await withFileLock(versionFilePath, async () => {
-            await atomicWriteFile(versionFilePath, newVersion, 'utf-8');
-        });
-        logger.info(`[Update] VERSION file updated to ${newVersion}`);
-    } catch (caught) { const error = caught as DynamicPayload;
-        logger.warn('[Update] Failed to update VERSION file:', error.message);
-    }
-
-    // 检查是否需要安装依赖
-    let needsRestart = false;
-    try {
-        // 确保本地版本号有 v 前缀，以匹配 git tag 格式
-        const localVersionTag = updateInfo.localVersion.startsWith('v') ? updateInfo.localVersion : `v${updateInfo.localVersion}`;
-        if (isValidVersionTag(localVersionTag) && isValidVersionTag(finalTag)) {
-            const { stdout: diffOutput } = await execFileAsync('git', ['diff', `${localVersionTag}..${finalTag}`, '--name-only']);
-            if (diffOutput.includes('package.json') || diffOutput.includes('package-lock.json')) {
-                logger.info('[Update] package.json changed, running npm install...');
-                await execAsync('npm install');
-                needsRestart = true;
+            const { stdout: statusOutput } = await execAsync('git status --porcelain', { timeout: EXEC_TIMEOUT_MS });
+            if (statusOutput.trim()) {
+                // 有未提交的更改，先 stash
+                logger.info('[Update] Stashing local changes...');
+                await execAsync('git stash', { timeout: EXEC_TIMEOUT_MS });
             }
-        } else {
-            logger.warn('[Update] Skipping package change check due to invalid version tag');
+        } catch (caught) { const error = caught as DynamicPayload;
+            logger.warn('[Update] Failed to check git status:', error.message);
         }
-    } catch (caught) { const error = caught as DynamicPayload;
-        logger.warn('[Update] Failed to check package changes:', error.message);
+
+        // 执行 checkout 到目标 tag
+        try {
+            logger.info(`[Update] Fetching tag ${finalTag} from origin...`);
+            try {
+                await execFileAsync('git', ['fetch', 'origin', 'tag', finalTag, '--force'], { timeout: EXEC_TIMEOUT_MS });
+            } catch (caught) { const fetchErr = caught as DynamicPayload;
+                logger.warn(`[Update] Failed to fetch tag ${finalTag} from origin: ${fetchErr.message}`);
+            }
+            logger.info(`[Update] Checking out to ${finalTag}...`);
+            await execFileAsync('git', ['checkout', finalTag], { timeout: EXEC_TIMEOUT_MS });
+        } catch (caught) { const error = caught as DynamicPayload;
+            logger.error('[Update] Failed to checkout:', error.message);
+            throw new Error(`Failed to switch to version ${finalTag}: ` + error.message);
+        }
+
+        // 更新 VERSION 文件（如果 tag 和 VERSION 文件不同步）
+        const versionFilePath = path.join(process.cwd(), 'VERSION');
+        try {
+            const newVersion = finalTag.replace(/^v/, '');
+            await withFileLock(versionFilePath, async () => {
+                await atomicWriteFile(versionFilePath, newVersion, 'utf-8');
+            });
+            logger.info(`[Update] VERSION file updated to ${newVersion}`);
+        } catch (caught) { const error = caught as DynamicPayload;
+            logger.warn('[Update] Failed to update VERSION file:', error.message);
+        }
+
+        // 检查是否需要安装依赖
+        let needsRestart = false;
+        try {
+            // 确保本地版本号有 v 前缀，以匹配 git tag 格式
+            const localVersionTag = updateInfo.localVersion.startsWith('v') ? updateInfo.localVersion : `v${updateInfo.localVersion}`;
+            if (isValidVersionTag(localVersionTag) && isValidVersionTag(finalTag)) {
+                const { stdout: diffOutput } = await execFileAsync('git', ['diff', `${localVersionTag}..${finalTag}`, '--name-only'], { timeout: EXEC_TIMEOUT_MS });
+                if (diffOutput.includes('package.json') || diffOutput.includes('package-lock.json')) {
+                    logger.info('[Update] package.json changed, running npm install...');
+                    await execAsync('npm install', { timeout: NPM_INSTALL_TIMEOUT_MS });
+                    needsRestart = true;
+                }
+            } else {
+                logger.warn('[Update] Skipping package change check due to invalid version tag');
+            }
+        } catch (caught) { const error = caught as DynamicPayload;
+            logger.warn('[Update] Failed to check package changes:', error.message);
+        }
+
+        logger.info(`[Update] Update completed successfully to ${finalTag}`);
+
+        return {
+            success: true,
+            message: `Successfully updated to version ${finalTag}`,
+            localVersion: updateInfo.localVersion,
+            latestVersion: latestTag,
+            targetVersion: finalTag,
+            updated: true,
+            updateMethod: 'git',
+            needsRestart: needsRestart,
+            restartMessage: needsRestart ? 'Dependencies updated, recommend restarting service to apply changes' : null
+        };
+    } finally {
+        updateInProgress = false;
     }
-
-    logger.info(`[Update] Update completed successfully to ${finalTag}`);
-
-    return {
-        success: true,
-        message: `Successfully updated to version ${finalTag}`,
-        localVersion: updateInfo.localVersion,
-        latestVersion: latestTag,
-        targetVersion: finalTag,
-        updated: true,
-        updateMethod: 'git',
-        needsRestart: needsRestart,
-        restartMessage: needsRestart ? 'Dependencies updated, recommend restarting service to apply changes' : null
-    };
 }
 
 /**
@@ -526,7 +540,9 @@ async function performTarballUpdate(localVersion: string, latestTag: string, rep
     const tarballCandidates = buildTarballCandidates(targetRepo, latestTag);
     const appDir = process.cwd();
     const tempDir = path.join(appDir, '.update_temp');
+    const backupDir = path.join(tempDir, '_backup');
     const tarballPath = path.join(tempDir, 'update.tar.gz');
+    const movedBackups: string[] = [];
 
     logger.info(`[Update] Starting tarball update to ${latestTag} (${targetRepo})...`);
 
@@ -548,6 +564,7 @@ async function performTarballUpdate(localVersion: string, latestTag: string, rep
                     headers: {
                         'User-Agent': 'AIClient2API-Updater'
                     },
+                    timeout: TARBALL_DOWNLOAD_TIMEOUT_MS,
                     redirect: 'follow'
                 });
 
@@ -573,7 +590,7 @@ async function performTarballUpdate(localVersion: string, latestTag: string, rep
 
         // 3. 解压 tarball
         logger.info('[Update] Extracting tarball...');
-        await execFileAsync('tar', ['-xzf', tarballPath, '-C', tempDir]);
+        await execFileAsync('tar', ['-xzf', tarballPath, '-C', tempDir], { timeout: EXEC_TIMEOUT_MS });
 
         // 4. 找到解压后的目录（查找包含 package.json 的解压子目录）
         const extractedItems = await fs.readdir(tempDir);
@@ -607,14 +624,15 @@ async function performTarballUpdate(localVersion: string, latestTag: string, rep
             ? readFileSync(path.join(appDir, 'package.json'), 'utf-8')
             : null;
 
-        // 5.5 在解压前删除 src/ 和 static/ 目录，确保旧代码被完全清除
+        // 5.5 先将旧 src/ 和 static/ 移入临时备份目录，确保复制失败时可回滚恢复
         const dirsToClean = ['src', 'static'];
+        await fs.mkdir(backupDir, { recursive: true });
         for (const dirName of dirsToClean) {
             const dirPath = path.join(appDir, dirName);
             if (existsSync(dirPath)) {
-                logger.info(`[Update] Removing old ${dirName}/ directory before extraction...`);
-                await fs.rm(dirPath, { recursive: true, force: true });
-                logger.info(`[Update] Old ${dirName}/ directory removed`);
+                logger.info(`[Update] Backing up old ${dirName}/ directory before copy...`);
+                await fs.rename(dirPath, path.join(backupDir, dirName));
+                movedBackups.push(dirName);
             }
         }
 
@@ -666,7 +684,7 @@ async function performTarballUpdate(localVersion: string, latestTag: string, rep
                 logger.info('[Update] package.json changed, running npm install...');
                 needsNpmInstall = true;
                 try {
-                    await execAsync('npm install', { cwd: appDir });
+                    await execAsync('npm install', { cwd: appDir, timeout: NPM_INSTALL_TIMEOUT_MS });
                     logger.info('[Update] npm install completed');
                 } catch (caught) { const npmError = caught as DynamicPayload;
                     logger.error('[Update] npm install failed:', npmError.message);
@@ -694,6 +712,21 @@ async function performTarballUpdate(localVersion: string, latestTag: string, rep
         };
 
     } catch (caught) { const error = caught as DynamicPayload;
+        for (const dirName of movedBackups) {
+            const backupPath = path.join(backupDir, dirName);
+            const destPath = path.join(appDir, dirName);
+            try {
+                if (existsSync(backupPath)) {
+                    if (existsSync(destPath)) {
+                        await fs.rm(destPath, { recursive: true, force: true });
+                    }
+                    await fs.rename(backupPath, destPath);
+                }
+            } catch (restoreError) {
+                logger.error(`[Update] Failed to restore ${dirName}/ from backup:`, restoreError);
+            }
+        }
+
         // 清理临时目录
         try {
             if (existsSync(tempDir)) {

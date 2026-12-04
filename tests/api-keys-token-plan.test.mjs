@@ -300,6 +300,65 @@ describe('端到端鉴权与预扣回收', () => {
         expect(after.plan.tokenUsed).toBe(20000);
     });
 
+    test('res.once("close") 提前触发释放后，finalizeApiKeyUsage 不得双重结算', async () => {
+        const km = await freshKeyManager();
+        const {
+            authenticateApiKeyRequest,
+            finalizeApiKeyUsage
+        } = await import('../src/services/api-keys/reservation.ts');
+        const key = await km.createKey('double-settle-guard', 999999);
+        await km.setKeyPlan(key.id, { packId: 'pack_100m', cycleId: 'week' });
+
+        // 并发在途请求 B，确保若发生二次扣减会暴露负向/错扣 bug
+        const resB = createMockRes();
+        const authB = await authenticateApiKeyRequest(
+            { method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${key.id}` } },
+            resB,
+            new URL('http://localhost/v1/chat/completions')
+        );
+
+        const resA = createMockRes();
+        const authA = await authenticateApiKeyRequest(
+            { method: 'POST', url: '/v1/chat/completions', headers: { authorization: `Bearer ${key.id}` } },
+            resA,
+            new URL('http://localhost/v1/chat/completions')
+        );
+
+        // 模拟 resA 提前 end/close 且 setImmediate 先于 finalizeApiKeyUsage 执行
+        resA.end('ok');
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        const mid = await km.getKey(key.id);
+        expect(mid.plan.tokenReserved).toBe(20000); // 仅剩请求 B 的预扣
+
+        await finalizeApiKeyUsage({
+            reservationToken: authA.data.apiKeyReservationToken,
+            apiKey: key.id,
+            reserved: authA.data.apiKeyReserved,
+            res: resA,
+            requestId: 'req-double-settle',
+            provider: 'test-p',
+            model: 'test-m',
+            requestFailed: false
+        });
+
+        const after = await km.getKey(key.id);
+        expect(after.plan.tokenReserved).toBe(20000); // B 的预扣不得被重复扣减抹掉
+        expect(after.plan.tokenUsed).toBe(0);
+
+        await finalizeApiKeyUsage({
+            reservationToken: authB.data.apiKeyReservationToken,
+            apiKey: key.id,
+            reserved: authB.data.apiKeyReserved,
+            res: resB,
+            requestId: 'req-b',
+            provider: 'test-p',
+            model: 'test-m',
+            requestFailed: true
+        });
+    });
+
     test('authenticateApiKeyRequest 返回的数据是纯数据（无循环引用，可安全并入 config）', async () => {
         const km = await freshKeyManager();
         const { authenticateApiKeyRequest } = await import('../src/services/api-keys/reservation.ts');

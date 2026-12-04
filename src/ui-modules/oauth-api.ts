@@ -4,7 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import logger from '../utils/logger.ts';
 import {
     handleGeminiAntigravityOAuth,
-    batchImportGeminiTokensStream
+    batchImportGeminiTokensStream,
+    getActiveGeminiOAuthPorts
 } from '../auth/gemini-oauth.ts';
 import {
     handleCodexOAuth,
@@ -118,7 +119,6 @@ export async function handleManualOAuthCallback(req: IncomingMessage, res: Serve
         }
 
         logger.info(`[OAuth Manual Callback] Processing manual callback for ${provider}`);
-        logger.info(`[OAuth Manual Callback] Callback URL: ${callbackUrl}`);
 
         // 特殊处理 Zed OAuth 回调
         if (provider === 'zed') {
@@ -159,14 +159,24 @@ export async function handleManualOAuthCallback(req: IncomingMessage, res: Serve
         }
 
         // 通过fetch请求本地OAuth回调服务器处理
-        // 使用localhost而不是原始hostname，确保请求到达本地服务器
+        // 校验目标端口属于当前活动的本地 OAuth 回调服务器（如 Gemini 8086），防止 SSRF
         const localUrl = new URL(callbackUrl);
+        const targetPort = Number(localUrl.port || (localUrl.protocol === 'https:' ? 443 : 80));
+        const activePorts = getActiveGeminiOAuthPorts();
+        if (!Number.isInteger(targetPort) || !activePorts.includes(targetPort)) {
+            return sendJson(res, 400, {
+                success: false,
+                error: 'No active OAuth callback server listening on callback URL port'
+            });
+        }
         localUrl.hostname = 'localhost';
         localUrl.protocol = 'http:';
+        localUrl.username = '';
+        localUrl.password = '';
 
         try {
-            logger.debug(`[OAuth Manual Callback] Sending request to local server: ${localUrl.href}`);
-            const response = await fetch(localUrl.href);
+            logger.debug(`[OAuth Manual Callback] Sending request to local OAuth callback server on port ${targetPort}`);
+            const response = await fetch(localUrl.href, { redirect: 'manual' });
 
             if (response.ok) {
                 logger.info(`[OAuth Manual Callback] Successfully processed callback for ${provider}`);

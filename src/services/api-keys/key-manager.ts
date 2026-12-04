@@ -155,14 +155,24 @@ function ensureLoaded(): Record<string, ApiKeyRecord> {
         const today = getTodayDateString();
 
         for (const [keyId, keyData] of Object.entries(loaded)) {
+            let keyChanged = false;
             if (keyData.plan) {
                 keyData.plan = normalizePlan(keyData.plan);
+                if (keyData.plan && keyData.plan.tokenReserved > 0) {
+                    keyData.plan.todayTokenUsed = Math.max(0, keyData.plan.todayTokenUsed - keyData.plan.tokenReserved);
+                    keyData.plan.tokenReserved = 0;
+                    keyChanged = true;
+                }
             }
             if (!keyData.usageHistory) {
                 keyData.usageHistory = {};
             }
-            checkDailyReset(keyData, today);
-            dirtyKeys.add(keyId);
+            if (checkDailyReset(keyData, today)) {
+                keyChanged = true;
+            }
+            if (keyChanged) {
+                dirtyKeys.add(keyId);
+            }
         }
 
         keyStore = loaded;
@@ -221,11 +231,13 @@ export async function persistIfDirty(): Promise<void> {
             while (isDirty && keyStore !== null) {
                 const versionAtStart = mutationVersion;
                 const dirtyIds = Array.from(dirtyKeys);
-                dirtyKeys.clear();
                 if (dirtyIds.length > 0) {
                     saveKeys(keyStore, dirtyIds);
+                    for (const id of dirtyIds) {
+                        dirtyKeys.delete(id);
+                    }
                 }
-                if (mutationVersion === versionAtStart) {
+                if (mutationVersion === versionAtStart && dirtyKeys.size === 0) {
                     isDirty = false;
                 }
             }
@@ -263,6 +275,7 @@ export function flushSync(): void {
 export function shutdownKeyManager(): void {
     flushSync();
     shutdownDb();
+    rateManager.clear();
     keyStore = null;
 }
 
@@ -426,6 +439,7 @@ export async function deleteKey(keyId: string): Promise<boolean> {
     if (!(keyId in store)) return false;
 
     delete store[keyId];
+    rateManager.remove(keyId);
     markDirty(keyId);
     logger.info(`[API Keys] Deleted key: ${keyId.substring(0, 12)}...`);
     return true;
@@ -563,6 +577,7 @@ export async function regenerateKey(oldKeyId: string): Promise<ApiKeyRecord | nu
 
     delete store[oldKeyId];
     store[newKeyId] = newKeyData;
+    rateManager.remove(oldKeyId);
 
     markDirty(oldKeyId);
     markDirty(newKeyId);
@@ -639,7 +654,7 @@ export async function reserveTokens(keyId: string, amount: number): Promise<Rese
     }
 
     // 每日速率保护
-    if (plan.dailyTokenCap && plan.todayTokenUsed + reserveAmount > plan.dailyTokenCap) {
+    if (plan.dailyTokenCap !== null && plan.dailyTokenCap !== undefined && plan.dailyTokenCap > 0 && plan.todayTokenUsed + reserveAmount > plan.dailyTokenCap) {
         return {
             ok: false,
             reason: 'daily_token_cap_exceeded',
@@ -779,7 +794,6 @@ export async function incrementUsage(
     keyData.totalCachedTokens = (keyData.totalCachedTokens || 0) + cachedTokens;
 
     rateManager.record(apiKey, totalTokens);
-    rateManager.record('global', totalTokens);
 
     const rates = rateManager.getStats(apiKey);
     keyData.maxQps = Math.max(keyData.maxQps || 0, rates.qps);

@@ -35,6 +35,7 @@ import type {
 } from './types.ts';
 
 const rateManager = new RateManager(60);
+const modelRateManager = new RateManager(60);
 const pendingRequests = new Map<string, PendingRequestState>();
 
 /** 进行中请求的 TTL：超过即认为该请求已异常结束，避免 Map 无限增长 */
@@ -190,7 +191,7 @@ export function finalizeRequest(params: FinalizeRequestParams): boolean {
         });
 
         rateManager.record(`provider:${recorded.provider}`, usage.totalTokens);
-        rateManager.record(`model:${recorded.model}`, usage.totalTokens);
+        modelRateManager.record(`${recorded.provider}:${recorded.model}`, usage.totalTokens);
         const rates = rateManager.getGlobalStats();
 
         logger.info(`${getTracePrefix(requestId)} >>> Request Finalized: Provider: ${recorded.provider} | Model: ${recorded.model} | Prompt: ${usage.promptTokens} | Completion: ${usage.completionTokens} | Total: ${usage.totalTokens} | Cached: ${usage.cachedTokens} | Stream: ${Boolean(state.isStream)} | QPS: ${rates.qps}`);
@@ -202,8 +203,8 @@ export function finalizeRequest(params: FinalizeRequestParams): boolean {
 }
 
 /** 把速率统计附加到任意 usage 块上（原地写入并返回同一个对象） */
-function attachRates<T extends RateFields>(block: T, scopeKey?: string): T {
-    const rates = scopeKey ? rateManager.getStats(scopeKey) : rateManager.getGlobalStats();
+function attachRates<T extends RateFields>(block: T, scopeKey?: string, manager: RateManager = rateManager): T {
+    const rates = scopeKey ? manager.getStats(scopeKey) : manager.getGlobalStats();
     block.qps = rates.qps;
     block.tps = rates.tps;
     block.rpm = rates.rpm;
@@ -214,7 +215,7 @@ function attachRates<T extends RateFields>(block: T, scopeKey?: string): T {
 }
 
 /** 落库字段 → 对外 UsageTotals（先补零速率，再按 scope 覆盖真实速率） */
-function withRates(stored: StoredUsage, scopeKey?: string): UsageTotals {
+function withRates(stored: StoredUsage, scopeKey?: string, manager: RateManager = rateManager): UsageTotals {
     const base: UsageTotals = {
         ...stored,
         qps: 0,
@@ -224,7 +225,7 @@ function withRates(stored: StoredUsage, scopeKey?: string): UsageTotals {
         maxTps: 0,
         maxRpm: 0
     };
-    return attachRates(base, scopeKey);
+    return attachRates(base, scopeKey, manager);
 }
 
 /**
@@ -245,7 +246,7 @@ export async function getStats(options: QueryStatsOptions = {}): Promise<StatsPa
     const byModel: ModelRow[] = storedByModel.map((row) => ({
         provider: row.provider,
         model: row.model,
-        ...withRates(row, `model:${row.model}`)
+        ...withRates(row, `${row.provider}:${row.model}`, modelRateManager)
     }));
 
     // byProvider 的「模型数」是 UI 需要的一列：等于该 provider 下 byModel 的行数（使用 Object.groupBy 优化检索复杂度为 O(N)）
@@ -274,6 +275,7 @@ export async function resetStats(): Promise<StatsPayload> {
     clearAllStats();
     pendingRequests.clear();
     rateManager.clear();
+    modelRateManager.clear();
     return getStats();
 }
 
@@ -282,6 +284,7 @@ export async function resetTokenStats(): Promise<StatsPayload> {
     clearTokenStats();
     pendingRequests.clear();
     rateManager.clear();
+    modelRateManager.clear();
     return getStats();
 }
 
@@ -289,5 +292,7 @@ export async function resetTokenStats(): Promise<StatsPayload> {
 export function shutdownStatsManager(): void {
     clearInterval(cleanupTimer);
     pendingRequests.clear();
+    rateManager.clear();
+    modelRateManager.clear();
     shutdownDb();
 }

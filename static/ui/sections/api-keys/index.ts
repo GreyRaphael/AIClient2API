@@ -163,8 +163,14 @@ export default function ApiKeysSection() {
         if (createPackId) {
             payload.packId = createPackId;
             payload.cycleId = createCycleId;
-            if (createDailyCap) {
-                payload.dailyTokenCap = Number(createDailyCap);
+            const trimmedCap = createDailyCap.trim();
+            if (trimmedCap) {
+                const cap = Number(trimmedCap);
+                if (!Number.isFinite(cap) || cap <= 0) {
+                    toast.error('每日 Token 上限必须是大于 0 的数字');
+                    return;
+                }
+                payload.dailyTokenCap = cap;
             }
         }
 
@@ -343,12 +349,22 @@ export default function ApiKeysSection() {
 
     const handleSavePlan = async (): Promise<void> => {
         if (!planModalKey) return;
+        const trimmedCap = planDailyCap.trim();
+        let dailyTokenCap: number | null = null;
+        if (trimmedCap) {
+            const parsed = Number(trimmedCap);
+            if (!Number.isFinite(parsed) || parsed <= 0) {
+                toast.error('每日 Token 上限必须是大于 0 的数字');
+                return;
+            }
+            dailyTokenCap = parsed;
+        }
         try {
             await api.post('/keys/plan', {
                 keyId: planModalKey.id,
                 packId: planPackId,
                 cycleId: planCycleId,
-                dailyTokenCap: planDailyCap ? Number(planDailyCap) : null
+                dailyTokenCap
             });
             toast.success('套餐设置成功');
             setPlanModalKey(null);

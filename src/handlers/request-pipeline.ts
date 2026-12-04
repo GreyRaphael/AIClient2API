@@ -412,6 +412,7 @@ async function handleStreamFailureRetry(
     context: RequestHandlerContext,
     retryMeta: {
         model: string;
+        requestedModel: string;
         CONFIG: DynamicPayload;
         maxRetries: number;
         currentRetry: number;
@@ -423,11 +424,12 @@ async function handleStreamFailureRetry(
     progress: StreamPumpProgress
 ): Promise<boolean> {
     const { res, fromProvider, toProvider, providerPoolManager, pooluuid, customName, retryContext } = context;
-    const { model, CONFIG, maxRetries, currentRetry, streamRequestId, streamAbortController, clientSignal } = retryMeta;
+    const { model, requestedModel, CONFIG, maxRetries, currentRetry, streamRequestId, streamAbortController, clientSignal } = retryMeta;
     const pipelineError = error as PipelineError;
     logger.error('\n[Server] Error during stream processing:', pipelineError.stack);
 
     if (progress.clientDisconnected.value) {
+        CONFIG._requestFailed = true;
         logger.info('[Stream] Skipping error response due to client disconnect');
         return true;
     }
@@ -440,16 +442,36 @@ async function handleStreamFailureRetry(
         return true;
     }
 
+    const retryModel = (typeof CONFIG._requestedRoutingModel === 'string' && CONFIG._requestedRoutingModel) || requestedModel;
+
     // 上游空响应（无文本/工具调用/思考内容）：使用独立的小额重试预算，
     // 不占用凭证切换预算（CREDENTIAL_SWITCH_MAX_RETRIES），重试沿用同一份 requestBody。
     if (pipelineError.isEmptyUpstreamResponse) {
         releaseCurrentSlot();
         const attemptsMade = retryContext?.emptyResponseRetry ?? 0;
         const emptyResponseStartedAt = retryContext?.emptyResponseStartedAt ?? Date.now();
-        const outcome = await resolveEmptyUpstreamResponseRetry(CONFIG, model, attemptsMade, '[Stream Retry]', toProvider, emptyResponseStartedAt);
+        const outcome = await resolveEmptyUpstreamResponseRetry(
+            CONFIG,
+            retryModel,
+            attemptsMade,
+            '[Stream Retry]',
+            toProvider,
+            emptyResponseStartedAt,
+            { clientDisconnected: progress.clientDisconnected, signal: progress.combinedSignal }
+        );
+        if (progress.clientDisconnected.value || progress.combinedSignal.aborted) {
+            CONFIG._requestFailed = true;
+            logger.info('[Stream Retry] Client disconnected during empty-response backoff; aborting retry.');
+            return true;
+        }
 
         if (outcome.retry && outcome.result) {
             const { result, emptyResponseRetry } = outcome;
+            const nextProvider = result.actualProviderType || toProvider;
+            const nextModel = result.actualModel || requestedModel;
+            const nextRequestBody = (nextProvider !== toProvider && typeof CONFIG._rebuildRequestBody === 'function')
+                ? CONFIG._rebuildRequestBody(nextProvider, nextModel)
+                : context.requestBody;
             const newRetryContext = createStreamRetryContext({
                 retryContext,
                 CONFIG,
@@ -469,8 +491,9 @@ async function handleStreamFailureRetry(
             await handleStreamRequest({
                 ...context,
                 service: result.service,
-                model: result.actualModel || model,
-                toProvider: result.actualProviderType || toProvider,
+                model: nextModel,
+                requestBody: nextRequestBody,
+                toProvider: nextProvider,
                 pooluuid: result.uuid,
                 customName: result.serviceConfig?.customName || customName,
                 retryContext: newRetryContext
@@ -504,16 +527,27 @@ async function handleStreamFailureRetry(
         const randomDelay = Math.floor(Math.random() * 10000);
         logger.info(`[Stream Retry] Credential marked unhealthy. Waiting ${randomDelay}ms before retry ${currentRetry + 1}/${maxRetries} with different credential...`);
         await sleep(randomDelay);
+        if (progress.clientDisconnected.value || progress.combinedSignal.aborted) {
+            CONFIG._requestFailed = true;
+            logger.info('[Stream Retry] Client disconnected during retry backoff; aborting retry.');
+            return true;
+        }
 
         try {
             const { getApiServiceWithFallback } = await import('../services/service-manager.ts');
-            const result = await getApiServiceWithFallback(CONFIG, model, {
+            const result = await getApiServiceWithFallback(CONFIG, retryModel, {
                 acquireSlot: true,
-                allowUnselectedModel: Boolean(CONFIG.customConfig)
+                allowUnselectedModel: Boolean(CONFIG.customConfig),
+                ...(CONFIG.customConfig ? { customModelConfig: CONFIG.customConfig } : {})
             });
 
             if (result && result.service && result.uuid !== pooluuid) {
                 logger.info(`[Stream Retry] Switched to new credential: ${result.uuid} (provider: ${result.actualProviderType})`);
+                const nextProvider = result.actualProviderType || toProvider;
+                const nextModel = result.actualModel || requestedModel;
+                const nextRequestBody = (nextProvider !== toProvider && typeof CONFIG._rebuildRequestBody === 'function')
+                    ? CONFIG._rebuildRequestBody(nextProvider, nextModel)
+                    : context.requestBody;
                 const newRetryContext = createStreamRetryContext({
                     retryContext,
                     CONFIG,
@@ -531,8 +565,9 @@ async function handleStreamFailureRetry(
                 await handleStreamRequest({
                     ...context,
                     service: result.service,
-                    model: result.actualModel || model,
-                    toProvider: result.actualProviderType || toProvider,
+                    model: nextModel,
+                    requestBody: nextRequestBody,
+                    toProvider: nextProvider,
                     pooluuid: result.uuid ?? null,
                     customName: result.serviceConfig?.customName || customName,
                     retryContext: newRetryContext
@@ -572,10 +607,15 @@ export async function handleStreamRequest(context: RequestHandlerContext) {
         customName,
         retryContext
     } = context;
+    const requestedModel = context.model;
     let responseClosed = false;
     const maxRetries = retryContext?.maxRetries ?? 5;
     const currentRetry = retryContext?.currentRetry ?? 0;
     const CONFIG = retryContext?.CONFIG || {};
+    if (CONFIG && typeof CONFIG === 'object') {
+        CONFIG._resolvedProvider = toProvider;
+        CONFIG._resolvedModel = requestedModel;
+    }
     // isRetry 用于判断当前调用是否是某次重试的递归帧：既包括凭证切换重试（currentRetry），
     // 也包括上游空响应重试（emptyResponseRetry，参见 resolveEmptyUpstreamResponseRetry）。只有最外层（非重试）的调用帧才负责
     // 绑定/解绑客户端事件监听器、发送响应头、以及在 finally 中写入流结束标记 / res.end()。
@@ -607,7 +647,7 @@ export async function handleStreamRequest(context: RequestHandlerContext) {
         ? Number(CONFIG.PRE_CONTENT_BUFFER_MAX_BYTES)
         : PRE_CONTENT_BUFFER_MAX_BYTES;
     const progress: StreamPumpProgress = {
-        model: context.model,
+        model: requestedModel,
         fullResponseText: '',
         anyDataSent: retryContext?.anyDataSent || false,
         hasToolCall: false,
@@ -631,11 +671,6 @@ export async function handleStreamRequest(context: RequestHandlerContext) {
             clientDisconnected.value = true;
         }
     });
-    using _heartbeat = {
-        [Symbol.dispose]() {
-            clearInterval(preContentHeartbeat);
-        }
-    };
 
     // 请求与响应转换共用同一个 requestId，确保 Codex 等转换器的工具名反向映射可以命中。
     // 必须在 try 外声明：finally 的兜底收尾也需要它。
@@ -652,6 +687,9 @@ export async function handleStreamRequest(context: RequestHandlerContext) {
             combinedSignal
         );
         progress.model = opened.actualModel;
+        if (CONFIG && typeof CONFIG === 'object') {
+            CONFIG._resolvedModel = opened.actualModel;
+        }
 
         await pumpUpstreamStream(
             res,
@@ -674,11 +712,14 @@ export async function handleStreamRequest(context: RequestHandlerContext) {
             progress
         );
     } catch (error) {
+        // 必须在进入重试递归前立即清理当前帧心跳，否则外层定时器会在重试及正常流式期间持续写入 keep-alive
+        clearInterval(preContentHeartbeat);
         responseClosed = await handleStreamFailureRetry(
             error,
             context,
             {
                 model: progress.model,
+                requestedModel,
                 CONFIG,
                 maxRetries,
                 currentRetry,
@@ -708,11 +749,102 @@ export async function handleStreamRequest(context: RequestHandlerContext) {
         }
 
         if (!isRetry) {
-            await logConversation('output', streamState.fullResponseText || progress.fullResponseText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+            const outputText = streamState.fullResponseText || progress.fullResponseText;
+            if (CONFIG._deferOutputLog) {
+                CONFIG._outputLogText = outputText;
+            } else {
+                await logConversation('output', outputText, PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+            }
         }
     }
 }
 
+
+function prepareRequestBodyForProvider(
+    originalRequestBody: RequestHandlerContext['requestBody'],
+    fromProvider: string,
+    toProvider: string,
+    model: string,
+    customModelConfig: RequestHandlerContext['requestBody'] | null,
+    conversationRequestId: string,
+    downstreamSessionId: string | null | undefined,
+    monitorRequestId: unknown
+): { processedRequestBody: RequestHandlerContext['requestBody']; nativeProtocol: string } {
+    // 使用浅拷贝以避免直接变异 originalRequestBody，保持原始数据的纯净性以供后续钩子及跨协议回退使用
+    let processedRequestBody: RequestHandlerContext['requestBody'] = { ...originalRequestBody };
+
+    if (monitorRequestId) {
+        processedRequestBody._monitorRequestId = monitorRequestId;
+    }
+
+    if (downstreamSessionId) {
+        processedRequestBody._downstreamSessionId = String(downstreamSessionId);
+    }
+
+    // 保留客户端原始思考档位与显式关闭标记（不可枚举，防止跨协议转换器吸附/截断后丢失原始档位）
+    const rawThinkingEffort = originalRequestBody.reasoning_effort
+        ?? originalRequestBody.reasoning?.effort
+        ?? originalRequestBody.output_config?.effort
+        ?? originalRequestBody.thinking?.effort
+        ?? originalRequestBody.extra_body?.anthropic?.thinking?.effort;
+    const rawThinkingDisabled =
+        String(rawThinkingEffort || '').trim().toLowerCase() === 'none' ||
+        String(originalRequestBody.thinking?.type || '').trim().toLowerCase() === 'disabled' ||
+        String(originalRequestBody.extra_body?.anthropic?.thinking?.type || '').trim().toLowerCase() === 'disabled';
+
+    // 请求侧桥接计划（与响应/流式共用）：Codex 的 /v1/responses 0-Hop 直通、
+    // Trae 三端 1-Hop 直出时都不应调用 Converter，由 Provider 直接消化下游协议请求体。
+    const requestBridgePlan = resolveBridgePlan(fromProvider, toProvider, model);
+    if (requestBridgePlan.needsConversion) {
+        logger.info(`[Request Convert] Converting request from ${fromProvider} to ${toProvider}`);
+        const preConvertBody = processedRequestBody;
+        processedRequestBody = convertData(preConvertBody, 'request', fromProvider, toProvider, model, conversationRequestId) as RequestHandlerContext['requestBody'];
+
+        // 保持以 _ 开头的内部属性（如 _monitorRequestId）
+        Object.keys(preConvertBody).forEach(key => {
+            if (key.startsWith('_') && processedRequestBody[key] === undefined) {
+                processedRequestBody[key] = preConvertBody[key];
+            }
+        });
+    } else {
+        logger.info(`[Request Convert] Request format matches backend provider. No conversion needed.`);
+    }
+
+    if (rawThinkingEffort !== undefined && rawThinkingEffort !== null && String(rawThinkingEffort).trim() !== '') {
+        Object.defineProperty(processedRequestBody, '_rawThinkingEffort', {
+            value: String(rawThinkingEffort).trim(),
+            enumerable: false,
+            configurable: true,
+            writable: true
+        });
+    }
+    if (rawThinkingDisabled) {
+        Object.defineProperty(processedRequestBody, '_rawThinkingDisabled', {
+            value: true,
+            enumerable: false,
+            configurable: true,
+            writable: true
+        });
+    }
+
+    // 若发往 Claude 协议前缀的上游（包括直通 claude-custom / zed），剥离虚拟签名避免服务端报 400
+    if (getProtocolPrefix(toProvider, model) === MODEL_PROTOCOL_PREFIX.CLAUDE &&
+        Array.isArray(processedRequestBody.messages) &&
+        isSignatureStrippingEnabled()) {
+        const { messages: strippedMessages, stripped } = stripVirtualSignatures(processedRequestBody.messages);
+        if (stripped > 0) {
+            logger.debug(`[Request Pipeline] Stripped ${stripped} virtual signature thinking block(s) before sending to Claude upstream`);
+            processedRequestBody.messages = strippedMessages;
+        }
+    }
+
+    // 应用自定义模型参数 (max_output_tokens)
+    if (customModelConfig) {
+        _applyCustomModelParameters(processedRequestBody, customModelConfig, toProvider, model, requestBridgePlan.nativeProtocol);
+    }
+
+    return { processedRequestBody, nativeProtocol: requestBridgePlan.nativeProtocol };
+}
 
 /**
  * Handles requests for listing available models. It fetches models from the
@@ -982,10 +1114,11 @@ export async function handleContentGenerationRequest(
     const shouldSelectByPool = Boolean(
         providerPoolManager && (CONFIG.MODEL_PROVIDER === MODEL_PROVIDER.AUTO || (CONFIG.providerPools && CONFIG.providerPools[CONFIG.MODEL_PROVIDER]))
     );
+    const requestedRoutingModel = model;
     let slotOwnedByPipeline = false;
     if (!service || shouldSelectByPool) {
         const { getApiServiceWithFallback } = await import('../services/service-manager.ts');
-        const result = await getApiServiceWithFallback(CONFIG, model, {
+        const result = await getApiServiceWithFallback(CONFIG, requestedRoutingModel, {
             acquireSlot: shouldSelectByPool,
             allowUnselectedModel: Boolean(customModelConfig),
             customModelConfig: customModelConfig || null
@@ -1018,86 +1151,39 @@ export async function handleContentGenerationRequest(
         await prepareReasoningEffortBeforeDispatch(service, toProvider, model, originalRequestBody);
 
         // 1. Convert request body from client format to backend format, if necessary.
-        // 使用浅拷贝以避免直接变异 originalRequestBody，保持原始数据的纯净性以供后续钩子使用
-        processedRequestBody = { ...originalRequestBody };
+        const prepared = prepareRequestBodyForProvider(
+            originalRequestBody,
+            fromProvider,
+            toProvider,
+            model,
+            customModelConfig || null,
+            conversationRequestId,
+            downstreamSessionId,
+            CONFIG._monitorRequestId
+        );
+        processedRequestBody = prepared.processedRequestBody;
 
-        // 将 _monitorRequestId 注入到 requestBody 中，以便在 service 内部访问
-        if (CONFIG._monitorRequestId) {
-            processedRequestBody._monitorRequestId = CONFIG._monitorRequestId;
-        }
-
-        // 注入客户端会话亲和性标识（用于上游 Session Affinity / KV Cache 亲和性）
-        if (downstreamSessionId) {
-            processedRequestBody._downstreamSessionId = String(downstreamSessionId);
-        }
-
-        // 保留客户端原始思考档位与显式关闭标记（不可枚举，防止跨协议转换器吸附/截断后丢失原始档位）
-        const rawThinkingEffort = originalRequestBody.reasoning_effort
-            ?? originalRequestBody.reasoning?.effort
-            ?? originalRequestBody.output_config?.effort
-            ?? originalRequestBody.thinking?.effort
-            ?? originalRequestBody.extra_body?.anthropic?.thinking?.effort;
-        const rawThinkingDisabled =
-            String(rawThinkingEffort || '').trim().toLowerCase() === 'none' ||
-            String(originalRequestBody.thinking?.type || '').trim().toLowerCase() === 'disabled' ||
-            String(originalRequestBody.extra_body?.anthropic?.thinking?.type || '').trim().toLowerCase() === 'disabled';
-
-        // 请求侧桥接计划（与响应/流式共用）：Codex 的 /v1/responses 0-Hop 直通、
-        // Trae 三端 1-Hop 直出时都不应调用 Converter，由 Provider 直接消化下游协议请求体。
-        const requestBridgePlan = resolveBridgePlan(fromProvider, toProvider, model);
-        if (requestBridgePlan.needsConversion) {
-            logger.info(`[Request Convert] Converting request from ${fromProvider} to ${toProvider}`);
-            const preConvertBody = processedRequestBody;
-            processedRequestBody = convertData(preConvertBody, 'request', fromProvider, toProvider, model, conversationRequestId) as DynamicPayload;
-
-            // 保持以 _ 开头的内部属性（如 _monitorRequestId）
-            Object.keys(preConvertBody).forEach(key => {
-                if (key.startsWith('_') && processedRequestBody[key] === undefined) {
-                    processedRequestBody[key] = preConvertBody[key];
-                }
-            });
-        } else {
-            logger.info(`[Request Convert] Request format matches backend provider. No conversion needed.`);
-        }
-
-        if (rawThinkingEffort !== undefined && rawThinkingEffort !== null && String(rawThinkingEffort).trim() !== '') {
-            Object.defineProperty(processedRequestBody, '_rawThinkingEffort', {
-                value: String(rawThinkingEffort).trim(),
-                enumerable: false,
-                configurable: true,
-                writable: true
-            });
-        }
-        if (rawThinkingDisabled) {
-            Object.defineProperty(processedRequestBody, '_rawThinkingDisabled', {
-                value: true,
-                enumerable: false,
-                configurable: true,
-                writable: true
-            });
-        }
-
-        // 若发往 Claude 协议前缀的上游（包括直通 claude-custom / zed），剥离虚拟签名避免服务端报 400
-        if (getProtocolPrefix(toProvider, model) === MODEL_PROTOCOL_PREFIX.CLAUDE &&
-            Array.isArray(processedRequestBody.messages) &&
-            isSignatureStrippingEnabled()) {
-            const { messages: strippedMessages, stripped } = stripVirtualSignatures(processedRequestBody.messages);
-            if (stripped > 0) {
-                logger.debug(`[Request Pipeline] Stripped ${stripped} virtual signature thinking block(s) before sending to Claude upstream`);
-                processedRequestBody.messages = strippedMessages;
-            }
-        }
-        
         // 4. Log the incoming prompt (after potential conversion to the backend's format).
-        const promptText = extractPromptText(processedRequestBody, toProvider, model, requestBridgePlan.nativeProtocol);
-        
-        // 4.1. 应用自定义模型参数 (max_output_tokens)
-        if (customModelConfig) {
-            _applyCustomModelParameters(processedRequestBody, customModelConfig, toProvider, model, requestBridgePlan.nativeProtocol);
-        }
-
+        const promptText = extractPromptText(processedRequestBody, toProvider, model, prepared.nativeProtocol);
         await logConversation('input', promptText, CONFIG.PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
-        
+
+        CONFIG._deferOutputLog = true;
+        CONFIG._outputLogText = '';
+        CONFIG._requestedRoutingModel = requestedRoutingModel;
+        CONFIG._resolvedProvider = toProvider;
+        CONFIG._resolvedModel = model;
+        CONFIG._rebuildRequestBody = (nextProvider: string, nextModel: string) =>
+            prepareRequestBodyForProvider(
+                originalRequestBody,
+                fromProvider,
+                nextProvider,
+                nextModel,
+                customModelConfig || null,
+                conversationRequestId,
+                downstreamSessionId,
+                CONFIG._monitorRequestId
+            ).processedRequestBody;
+
         const credentialSwitchMaxRetries = CONFIG.CREDENTIAL_SWITCH_MAX_RETRIES || 5;
         const clientSignal = (req as DynamicPayload)?.signal;
         retryContext = {
@@ -1116,69 +1202,71 @@ export async function handleContentGenerationRequest(
         }
         throw prepError;
     }
-    
-    if (isStream) {
-        const handlerContext: RequestHandlerContext = {
-            res,
-            service,
-            model,
-            requestBody: processedRequestBody,
-            fromProvider,
-            toProvider,
-            promptLogMode: CONFIG.PROMPT_LOG_MODE,
-            promptLogFilename: PROMPT_LOG_FILENAME,
-            providerPoolManager,
-            pooluuid: actualUuid,
-            customName: actualCustomName,
-            retryContext
-        };
-        await handleStreamRequest(handlerContext);
-    } else {
-        await handleUnaryRequest({
-            res,
-            service,
-            model,
-            requestBody: processedRequestBody,
-            fromProvider,
-            toProvider,
-            promptLogMode: CONFIG.PROMPT_LOG_MODE,
-            promptLogFilename: PROMPT_LOG_FILENAME,
-            providerPoolManager,
-            pooluuid: actualUuid,
-            customName: actualCustomName,
-            retryContext
-        });
-    }
 
-    // 同步更新模型名称（如果处理器内部或提供者发生了回退）
-    if (processedRequestBody.model && processedRequestBody.model !== model) {
-        model = processedRequestBody.model;
-    }
-
-    // 令牌管理 (API Keys) 记账与结算
-    try {
-        await finalizeApiKeyUsage({
-            requestId: CONFIG._monitorRequestId as string | null,
-            apiKey: (CONFIG.apiKey || CONFIG.potluckApiKey) as string | null,
-            reserved: Number(CONFIG.apiKeyReserved ?? CONFIG.potluckReserved) || 0,
-            reservationToken: (CONFIG.apiKeyReservationToken || CONFIG.potluckReservationToken) as string | null,
-            statusCode: res.statusCode,
-            requestFailed: Boolean(CONFIG._requestFailed),
-            provider: toProvider,
-            model: model
-        });
-    } catch (e) { /* 静默失败，不影响主流程 */ }
-
-    // 核心用量结算：必须独立执行
-    // requestId 直接取 CONFIG._monitorRequestId（request-handler.ts 对每个请求设置）。
-    // finalizeRequest 内部 try/catch。
-    finalizeRequest({
-        requestId: getMonitorRequestId(CONFIG),
+    const handlerContext: RequestHandlerContext = {
+        res,
+        service,
         model,
-        provider: toProvider,
+        requestBody: processedRequestBody,
         fromProvider,
-        isStream
-    });
+        toProvider,
+        promptLogMode: CONFIG.PROMPT_LOG_MODE,
+        promptLogFilename: PROMPT_LOG_FILENAME,
+        providerPoolManager,
+        pooluuid: actualUuid,
+        customName: actualCustomName,
+        retryContext
+    };
+
+    try {
+        if (isStream) {
+            await handleStreamRequest(handlerContext);
+        } else {
+            await handleUnaryRequest(handlerContext);
+        }
+    } catch (err) {
+        CONFIG._requestFailed = true;
+        throw err;
+    } finally {
+        const finalProvider = (typeof CONFIG._resolvedProvider === 'string' && CONFIG._resolvedProvider) || toProvider;
+        let finalModel = (typeof CONFIG._resolvedModel === 'string' && CONFIG._resolvedModel) || model;
+        if (finalModel === model && processedRequestBody.model && processedRequestBody.model !== model) {
+            finalModel = processedRequestBody.model;
+        }
+        delete CONFIG._rebuildRequestBody;
+
+        // 令牌管理 (API Keys) 记账与结算：必须在 post-response 日志 I/O 之前完成，
+        // 避免 res.end() 触发 close -> setImmediate 提前归还预扣引发双倍结算。
+        try {
+            await finalizeApiKeyUsage({
+                requestId: CONFIG._monitorRequestId as string | null,
+                apiKey: (CONFIG.apiKey || CONFIG.potluckApiKey) as string | null,
+                reserved: Number(CONFIG.apiKeyReserved ?? CONFIG.potluckReserved) || 0,
+                reservationToken: (CONFIG.apiKeyReservationToken || CONFIG.potluckReservationToken) as string | null,
+                statusCode: res.statusCode,
+                requestFailed: Boolean(CONFIG._requestFailed),
+                provider: finalProvider,
+                model: finalModel
+            });
+        } catch (e) { /* 静默失败，不影响主流程 */ }
+
+        // 核心用量结算：必须独立执行
+        // requestId 直接取 CONFIG._monitorRequestId（request-handler.ts 对每个请求设置）。
+        // finalizeRequest 内部 try/catch。
+        finalizeRequest({
+            requestId: getMonitorRequestId(CONFIG),
+            model: finalModel,
+            provider: finalProvider,
+            fromProvider,
+            isStream
+        });
+    }
+
+    if (CONFIG._outputLogText) {
+        const outputLogText = CONFIG._outputLogText;
+        delete CONFIG._outputLogText;
+        await logConversation('output', outputLogText, CONFIG.PROMPT_LOG_MODE, PROMPT_LOG_FILENAME);
+    }
 }
 
 /**

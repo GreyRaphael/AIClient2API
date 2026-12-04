@@ -33,7 +33,28 @@ interface ReservationEntry {
 }
 
 const reservationRegistry = new Map<string, ReservationEntry>();
-const pendingUsage = new Map<string, NormalizedUsage>();
+const pendingUsage = new Map<string, { usage: NormalizedUsage; updatedAt: number }>();
+const PENDING_USAGE_TTL_MS = 10 * 60 * 1000;
+
+function sweepExpiredPendingUsage(now: number = Date.now()): void {
+    for (const [reqId, entry] of pendingUsage.entries()) {
+        if (now - entry.updatedAt > PENDING_USAGE_TTL_MS) {
+            pendingUsage.delete(reqId);
+        }
+    }
+}
+
+function recordPendingUsage(requestId: string, nativePayload: unknown, clientPayload: unknown): void {
+    const now = Date.now();
+    if (pendingUsage.size > 200) {
+        sweepExpiredPendingUsage(now);
+    }
+    const current = pendingUsage.get(requestId)?.usage || { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
+    pendingUsage.set(requestId, {
+        usage: mergeUsage(current, extractUsage(nativePayload, clientPayload)),
+        updatedAt: now
+    });
+}
 
 const BILLABLE_GENERATION_PATHS = [
     '/v1/chat/completions',
@@ -346,8 +367,7 @@ export function recordApiKeyUnaryResponse(
     clientResponse?: unknown
 ): void {
     if (!requestId) return;
-    const current = pendingUsage.get(requestId) || { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
-    pendingUsage.set(requestId, mergeUsage(current, extractUsage(nativeResponse, clientResponse)));
+    recordPendingUsage(requestId, nativeResponse, clientResponse);
 }
 
 export function recordApiKeyStreamChunk(
@@ -356,8 +376,7 @@ export function recordApiKeyStreamChunk(
     chunkToSend: unknown
 ): void {
     if (!requestId) return;
-    const current = pendingUsage.get(requestId) || { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0 };
-    pendingUsage.set(requestId, mergeUsage(current, extractUsage(nativeChunk, chunkToSend)));
+    recordPendingUsage(requestId, nativeChunk, chunkToSend);
 }
 
 export async function finalizeApiKeyUsage(params: FinalizeApiKeyUsageParams): Promise<void> {
@@ -375,7 +394,8 @@ export async function finalizeApiKeyUsage(params: FinalizeApiKeyUsageParams): Pr
     const entry = token ? reservationRegistry.get(token) : null;
     if (token) reservationRegistry.delete(token);
 
-    const alreadySettled = Boolean(entry?.settled);
+    // 若携带 reservationToken 但 registry 已无记录，说明已由 res.once('close') 兜底退还，不得再次回退 initialReserved 重复结算
+    const alreadySettled = Boolean(entry?.settled) || Boolean(token && !entry);
     const effectiveStatusCode = Number(entry?.res?.statusCode) || explicitStatus;
     if (entry) {
         entry.settled = true;
@@ -384,11 +404,12 @@ export async function finalizeApiKeyUsage(params: FinalizeApiKeyUsageParams): Pr
 
     if (!effectiveApiKey) {
         if (effectiveRequestId) pendingUsage.delete(effectiveRequestId);
+        if (pendingUsage.size > 0) sweepExpiredPendingUsage();
         return;
     }
 
     try {
-        const capturedUsage = effectiveRequestId ? pendingUsage.get(effectiveRequestId) : null;
+        const capturedUsage = effectiveRequestId ? pendingUsage.get(effectiveRequestId)?.usage || null : null;
         const actualTokens = Number(capturedUsage?.totalTokens) || 0;
         const isFailure = isExplicitFail || effectiveStatusCode >= 400;
         const responseSucceeded = !isFailure && (Boolean(capturedUsage) || actualTokens > 0);
@@ -404,7 +425,7 @@ export async function finalizeApiKeyUsage(params: FinalizeApiKeyUsageParams): Pr
             );
         }
 
-        const reserved = Number(entry?.reserved ?? initialReserved) || 0;
+        const reserved = token ? (entry ? entry.reserved : 0) : (Number(initialReserved) || 0);
         if (reserved > 0 && !alreadySettled) {
             const settled = await settleTokens(
                 effectiveApiKey,
@@ -421,5 +442,6 @@ export async function finalizeApiKeyUsage(params: FinalizeApiKeyUsageParams): Pr
         logger.error('[API Keys] Failed to record usage:', (error as Error)?.message || error);
     } finally {
         if (effectiveRequestId) pendingUsage.delete(effectiveRequestId);
+        if (pendingUsage.size > 0) sweepExpiredPendingUsage();
     }
 }

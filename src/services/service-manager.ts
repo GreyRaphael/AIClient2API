@@ -170,14 +170,15 @@ async function _resolveEffectiveRouting(
     if (requestedModel && (requestedModel.includes(':') || requestedModel.includes('/'))) {
         const sep = requestedModel.includes(':') ? ':' : '/';
         const [prefix, ...modelParts] = requestedModel.split(sep);
-        if (!prefix) return { effectiveProvider, actualModelName };
-        const modelSuffix = modelParts.join(sep);
-        // 检查前缀是否是有效的提供商标识
-        const providerPoolManager = getProviderPoolManager();
-        if (providerPoolManager && (providerPoolManager.providerStatus?.[prefix] || config.providerPools?.[prefix])) {
-            effectiveProvider = prefix;
-            actualModelName = modelSuffix;
-            logger.info(`[Routing] Prefix resolved: ${prefix}${sep}${modelSuffix}`);
+        if (prefix) {
+            const modelSuffix = modelParts.join(sep);
+            // 检查前缀是否是有效的提供商标识
+            const providerPoolManager = getProviderPoolManager();
+            if (providerPoolManager && (providerPoolManager.providerStatus?.[prefix] || config.providerPools?.[prefix])) {
+                effectiveProvider = prefix;
+                actualModelName = modelSuffix;
+                logger.info(`[Routing] Prefix resolved: ${prefix}${sep}${modelSuffix}`);
+            }
         }
     }
 
@@ -201,34 +202,34 @@ export async function getApiServiceWithFallback(
     requestedModel: string | null = null,
     options: Record<string, any> = {}
 ) {
-    // 1. 前置路由解析
+    // 1. 前置路由解析（不原地修改调用方的 config.MODEL_PROVIDER）
     const { effectiveProvider, actualModelName } = await _resolveEffectiveRouting(config, requestedModel);
-    config.MODEL_PROVIDER = effectiveProvider;
 
     // 模型列表特殊场景：AUTO 且无模型名
     if (effectiveProvider === MODEL_PROVIDER.AUTO && !actualModelName) {
-        return { service: null, serviceConfig: config, actualProviderType: effectiveProvider, isFallback: false, uuid: null, actualModel: null };
+        const serviceConfig = config.MODEL_PROVIDER === effectiveProvider ? config : { ...config, MODEL_PROVIDER: effectiveProvider };
+        return { service: null, serviceConfig, actualProviderType: effectiveProvider, isFallback: false, uuid: null, actualModel: null };
     }
 
-    let serviceConfig = config;
-    let actualProviderType = config.MODEL_PROVIDER;
+    let serviceConfig = config.MODEL_PROVIDER === effectiveProvider ? config : { ...config, MODEL_PROVIDER: effectiveProvider };
+    let actualProviderType = effectiveProvider;
     let isFallback = false;
     let selectedUuid: string | null = null;
     let actualModel = actualModelName;
     
-    const isPoolable = PROVIDER_MAPPINGS.some(m => m.providerType === config.MODEL_PROVIDER);
+    const isPoolable = PROVIDER_MAPPINGS.some(m => m.providerType === effectiveProvider);
     const providerPoolManager = getProviderPoolManager();
-    if (providerPoolManager && ((config.providerPools && config.providerPools[config.MODEL_PROVIDER]) || isPoolable)) {
+    if (providerPoolManager && ((config.providerPools && config.providerPools[effectiveProvider]) || isPoolable)) {
         // 如果开启了并发限制，则使用 acquireSlot 进行选择和占位
         const useAcquire = Boolean(options.acquireSlot);
         const selectedResult = useAcquire
             ? await providerPoolManager.acquireSlotWithFallback(
-                config.MODEL_PROVIDER,
+                effectiveProvider,
                 actualModelName,
                 options
             )
             : await providerPoolManager.selectProviderWithFallback(
-                config.MODEL_PROVIDER,
+                effectiveProvider,
                 actualModelName,
                 { ...options, skipUsageCount: true }
             );
@@ -237,7 +238,7 @@ export async function getApiServiceWithFallback(
             const { config: selectedProviderConfig, actualProviderType: selectedType, isFallback: fallbackUsed } = selectedResult;
 
             // 浅拷贝合并选中的提供者配置到当前请求 config，避免深拷贝整份 providerPools
-            serviceConfig = { ...config, ...selectedProviderConfig };
+            serviceConfig = { ...config, MODEL_PROVIDER: effectiveProvider, ...selectedProviderConfig };
             delete serviceConfig.providerPools;
 
             actualProviderType = selectedType;
@@ -245,14 +246,11 @@ export async function getApiServiceWithFallback(
             selectedUuid = selectedProviderConfig.uuid ?? null;
             actualModel = actualModelName;
         } else {
-            const errorMsg = `[API Service] No healthy provider found in pool for ${config.MODEL_PROVIDER}${actualModelName ? ` supporting model: ${actualModelName}` : ''}`;
+            const errorMsg = `[API Service] No healthy provider found in pool for ${effectiveProvider}${actualModelName ? ` supporting model: ${actualModelName}` : ''}`;
             logger.error(errorMsg);
             // 指定模型在池中没有可用节点 = 客户端请求了不可服务的模型 -> 4xx
             throw createClientRequestError(errorMsg, 400);
         }
-    } else if (effectiveProvider === MODEL_PROVIDER.AUTO && actualModelName) {
-        // 如果在 AUTO 模式下依然没能解析出具体提供商，则报错
-        throw createClientRequestError(`[API Service] Auto-routing failed: Model name must include a provider prefix (e.g., 'provider:model'). Received: '${actualModelName}'`);
     }
     
     const service = getServiceAdapter(serviceConfig);

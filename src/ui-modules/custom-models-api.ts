@@ -47,7 +47,7 @@ export async function handleGetCustomModels(res: ServerResponse, currentConfig: 
 export async function handleAddCustomModel(req: IncomingMessage, res: ServerResponse, currentConfig: DynamicPayload): Promise<boolean> {
     try {
         const body = await getRequestBody(req);
-        const filePath = CONFIG.CUSTOM_MODELS_FILE_PATH || 'configs/custom_models.json';
+        const filePath = customModelsPath(currentConfig);
         return await withFileLock(filePath, () => _handleAddCustomModel(res, currentConfig, body));
     } catch (err) {
         return sendOperationError(res, 500, err, 'File operation failed: ');
@@ -96,7 +96,7 @@ async function _handleAddCustomModel(res: ServerResponse, currentConfig: Dynamic
 export async function handleUpdateCustomModel(req: IncomingMessage, res: ServerResponse, currentConfig: DynamicPayload, modelId: string): Promise<boolean> {
     try {
         const body = await getRequestBody(req);
-        const filePath = CONFIG.CUSTOM_MODELS_FILE_PATH || 'configs/custom_models.json';
+        const filePath = customModelsPath(currentConfig);
         return await withFileLock(filePath, () => _handleUpdateCustomModel(res, currentConfig, modelId, body));
     } catch (err) {
         return sendOperationError(res, 500, err, 'File operation failed: ');
@@ -147,7 +147,7 @@ async function _handleUpdateCustomModel(res: ServerResponse, currentConfig: Dyna
  */
 export async function handleDeleteCustomModel(res: ServerResponse, currentConfig: DynamicPayload, modelId: string): Promise<boolean> {
     try {
-        const filePath = CONFIG.CUSTOM_MODELS_FILE_PATH || 'configs/custom_models.json';
+        const filePath = customModelsPath(currentConfig);
         return await withFileLock(filePath, () => _handleDeleteCustomModel(res, currentConfig, modelId));
     } catch (err) {
         return sendOperationError(res, 500, err, 'File operation failed: ');

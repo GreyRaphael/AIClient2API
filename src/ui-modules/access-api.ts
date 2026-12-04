@@ -3,7 +3,7 @@ import type { ProviderPoolManager } from '../providers/provider-pool-manager.ts'
 
 
 import { existsSync, readFileSync } from 'fs';
-import { sendJson } from './http-helpers.ts';
+import { NO_STORE_HEADERS, sendJson } from './http-helpers.ts';
 import { providerPoolsPath } from './provider-pools-store.ts';
 import type { DynamicPayload } from '../../types/dynamic-payload.js';
 
@@ -126,5 +126,5 @@ export async function handleGetAccessInfo(
 ): Promise<boolean> {
     const { getRegisteredProviders } = await import('../providers/adapter.ts');
     const payload = buildAccessInfoPayload(currentConfig, providerPoolManager, getRegisteredProviders());
-    return sendJson(res, 200, payload);
+    return sendJson(res, 200, payload, NO_STORE_HEADERS);
 }

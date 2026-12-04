@@ -28,15 +28,7 @@ export function handleError(
     fromProvider: string | null = null,
     req: IncomingMessage | null = null
 ): void {
-    const rawStatusCode = (error as PipelineError).response?.status || error.statusCode || (error as PipelineError).status || (error as PipelineError).code || 500;
-    let statusCode = ensureValidStatusCode(rawStatusCode);
-
-    // 客户端请求错误纠正：这些错误源于调用方（模型名缺前缀、指定模型无可用节点等），
-    // 但历史上会兜底成 500。5xx 会让客户端误以为网关故障并盲目重试，故映射为 4xx。
-    // 只用显式标记判断（error.clientError），不靠消息文本猜测，避免误伤真实上游故障。
-    if ((error as PipelineError).clientError && statusCode >= 500) {
-        statusCode = 400;
-    }
+    const statusCode = resolveErrorStatusCode(error);
     
     // 如果没有提供 fromProvider 但提供了 req，尝试从路径推断
     if (!fromProvider && req && req.url) {
@@ -47,11 +39,24 @@ export function handleError(
 
     // 如果指定了客户端协议，则使用 createErrorResponse 创建符合该协议的错误响应
     if (fromProvider) {
+        const loggedMessage = (error?.message && error.message.trim() !== '') ? error.message.trim() : getErrorMessage(error);
+        logger.error(`\n[Server] Request failed (${statusCode}): ${loggedMessage}`);
+        if (error?.stack) {
+            logger.error('[Server] Full error details:', error.stack);
+        }
+        if (res.writableEnded || res.destroyed) {
+            logger.warn('[Server] Response already ended or destroyed, skipping error response');
+            return;
+        }
         const errorResponse = createErrorResponse(error as PipelineError, fromProvider);
         if (!res.headersSent) {
             res.writeHead(statusCode, { 'Content-Type': 'application/json' });
         }
-        res.end(JSON.stringify(errorResponse));
+        try {
+            res.end(JSON.stringify(errorResponse));
+        } catch (writeError) {
+            logger.error('[Server] Failed to write error response:', getErrorMessage(writeError));
+        }
         return;
     }
 

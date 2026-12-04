@@ -75,6 +75,10 @@ interface ImportProgressData {
  */
 const activeServers = new Map<string, ActiveServerInfo>();
 
+export function getActiveGeminiOAuthPorts(): number[] {
+    return Array.from(activeServers.values(), (info) => info.port);
+}
+
 function generateResponsePage(isSuccess: boolean, message: string, provider: string | null = null): string {
     return generateOAuthResponsePage(isSuccess, message, { provider, notifyOpener: true });
 }

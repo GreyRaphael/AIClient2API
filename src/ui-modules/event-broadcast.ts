@@ -14,8 +14,9 @@ interface LogEntry {
 
 interface EventBroadcastGlobals {
     eventClients: ServerResponse[];
-    logBuffer: LogEntry[];
 }
+
+let hooksInitialized = false;
 
 function toError(error: unknown): Error {
     return error instanceof Error ? error : new Error(String(error));
@@ -24,7 +25,6 @@ function toError(error: unknown): Error {
 function broadcastGlobals(): EventBroadcastGlobals {
     const globals = global as unknown as Partial<EventBroadcastGlobals>;
     if (!globals.eventClients) globals.eventClients = [];
-    if (!globals.logBuffer) globals.logBuffer = [];
     return globals as EventBroadcastGlobals;
 }
 
@@ -34,13 +34,19 @@ function broadcastGlobals(): EventBroadcastGlobals {
  * @param {unknown} data - The data to broadcast
  */
 export function broadcastEvent(eventType: string, data: unknown): void {
-    if (broadcastGlobals().eventClients && broadcastGlobals().eventClients.length > 0) {
-        const payload = typeof data === 'string' ? data : JSON.stringify(data);
-        broadcastGlobals().eventClients.forEach((client: ServerResponse) => {
+    const globals = broadcastGlobals();
+    if (!globals.eventClients || globals.eventClients.length === 0) return;
+    const payload = typeof data === 'string' ? data : JSON.stringify(data);
+    globals.eventClients = globals.eventClients.filter((client: ServerResponse) => {
+        if (client.writableEnded || client.destroyed) return false;
+        try {
             client.write(`event: ${eventType}\n`);
             client.write(`data: ${payload}\n\n`);
-        });
-    }
+            return true;
+        } catch {
+            return false;
+        }
+    });
 }
 
 /**
@@ -61,52 +67,42 @@ export async function handleEvents(req: IncomingMessage, res: ServerResponse): P
         return true;
     }
 
-    // Store the response object for broadcasting
-    if (!broadcastGlobals().eventClients) {
-        broadcastGlobals().eventClients = [];
-    }
-    broadcastGlobals().eventClients.push(res);
+    const globals = broadcastGlobals();
+    globals.eventClients.push(res);
+
+    let cleaned = false;
+    let keepAlive: NodeJS.Timeout;
+    const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        clearInterval(keepAlive);
+        globals.eventClients = globals.eventClients.filter((r: ServerResponse) => r !== res);
+    };
 
     // Keep connection alive
-    const keepAlive = setInterval(() => {
+    keepAlive = setInterval(() => {
         if (!res.writableEnded && !res.destroyed) {
             try {
                 res.write(':\n\n');
             } catch (caught) { const err = toError(caught);
                 logger.error('[Event Broadcast] Failed to write keepalive:', err.message);
-                clearInterval(keepAlive);
-                broadcastGlobals().eventClients = broadcastGlobals().eventClients.filter((r: ServerResponse) => r !== res);
+                cleanup();
             }
         } else {
-            clearInterval(keepAlive);
-            broadcastGlobals().eventClients = broadcastGlobals().eventClients.filter((r: ServerResponse) => r !== res);
+            cleanup();
         }
     }, 30000);
 
-    req.on('close', () => {
-        clearInterval(keepAlive);
-        broadcastGlobals().eventClients = broadcastGlobals().eventClients.filter((r: ServerResponse) => r !== res);
-    });
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
 
     return true;
 }
 
-/**
- * Initialize UI management features
- */
-export function initializeUIManagement() {
-    // Initialize log broadcasting for UI
-    if (!broadcastGlobals().eventClients) {
-        broadcastGlobals().eventClients = [];
-    }
-    if (!broadcastGlobals().logBuffer) {
-        broadcastGlobals().logBuffer = [];
-    }
-
-    // Override console.log to broadcast logs
-    const originalLog = console.log;
-    console.log = function(...args: unknown[]): void {
-        originalLog.apply(console, args);
+function wrapConsoleMethod(level: 'info' | 'error', originalFn: (...args: unknown[]) => void): (...args: unknown[]) => void {
+    return function(...args: unknown[]): void {
+        originalFn.apply(console, args);
 
         let message = args.map((arg: unknown) => {
             if (typeof arg === 'string') return arg;
@@ -122,44 +118,23 @@ export function initializeUIManagement() {
 
         const logEntry: LogEntry = {
             timestamp: new Date().toISOString(),
-            level: 'info',
-            message: message
+            level,
+            message
         };
-        broadcastGlobals().logBuffer.push(logEntry);
-        if (broadcastGlobals().logBuffer.length > 100) {
-            broadcastGlobals().logBuffer.shift();
-        }
         broadcastEvent('log', logEntry);
     };
+}
 
-    // Override console.error to broadcast errors
-    const originalError = console.error;
-    console.error = function(...args: unknown[]): void {
-        originalError.apply(console, args);
+/**
+ * Initialize UI management features
+ */
+export function initializeUIManagement() {
+    broadcastGlobals();
+    if (hooksInitialized) return;
+    hooksInitialized = true;
 
-        let message = args.map((arg: unknown) => {
-            if (typeof arg === 'string') return arg;
-            try {
-                return JSON.stringify(arg);
-            } catch {
-                return String(arg);
-            }
-        }).join(' ');
-
-        // Strip server-side timestamp if present
-        message = message.replace(/^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\]\s*/, '');
-
-        const logEntry: LogEntry = {
-            timestamp: new Date().toISOString(),
-            level: 'error',
-            message: message
-        };
-        broadcastGlobals().logBuffer.push(logEntry);
-        if (broadcastGlobals().logBuffer.length > 100) {
-            broadcastGlobals().logBuffer.shift();
-        }
-        broadcastEvent('log', logEntry);
-    };
+    console.log = wrapConsoleMethod('info', console.log);
+    console.error = wrapConsoleMethod('error', console.error);
 }
 
 const ALLOWED_UPLOAD_EXTS = ['.json', '.txt', '.key', '.pem', '.p12', '.pfx'];

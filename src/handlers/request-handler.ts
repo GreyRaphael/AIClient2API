@@ -52,7 +52,16 @@ export function createRequestHandler(
                 const host = req.headers.host;
                 currentConfig.requestBaseUrl = `${protocol}://${host}`;
                 
-                const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+                let requestUrl: URL;
+                try {
+                    requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+                } catch {
+                    if (!res.writableEnded && !res.destroyed) {
+                        res.writeHead(400, { 'Content-Type': 'application/json' });
+                        res.end(JSON.stringify({ error: { message: 'Bad Request: Invalid URL or Host header', type: 'invalid_request_error' } }));
+                    }
+                    return;
+                }
                 let path = requestUrl.pathname;
                 // 规范化路径：移除末尾斜杠（除非是根路径）
                 if (path.length > 1 && path.endsWith('/')) {
@@ -206,7 +215,7 @@ export function createRequestHandler(
                     // Handle count_tokens requests (Anthropic API compatible)
                     if (path.includes('/count_tokens') && method === 'POST') {
                         try {
-                            const body = await getRequestBody(req, { maxBytes: 1024 * 1024 * 2 }) as DynamicPayload; // Limit to 1MB
+                            const body = await getRequestBody(req, { maxBytes: 1024 * 1024 * 2 }) as DynamicPayload; // Limit to 2MB
                             logger.info(`[Server] Handling count_tokens request for model: ${body.model}`);
 
                             // Use common utility method directly
@@ -222,8 +231,11 @@ export function createRequestHandler(
                             }
                             return true;
                         } catch (error) {
-                            logger.error(`[Server] count_tokens error: ${getErrorMessage(error)}`);
-                            handleError(res, { status: 500, message: `Failed to count tokens: ${getErrorMessage(error)}` }, currentConfig.MODEL_PROVIDER, null, req);
+                            const message = getErrorMessage(error);
+                            logger.error(`[Server] count_tokens error: ${message}`);
+                            const err = error as PipelineError;
+                            const status = err?.statusCode || err?.status || (message === 'Invalid JSON in request body.' ? 400 : 500);
+                            handleError(res, { status, message: `Failed to count tokens: ${message}` }, currentConfig.MODEL_PROVIDER, null, req);
                             return;
                         }
                     }
