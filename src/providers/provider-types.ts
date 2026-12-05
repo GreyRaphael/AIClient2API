@@ -35,7 +35,7 @@ export interface ProviderConfig {
 export interface ProviderStatusState {
     activeCount: number;
     waitingCount: number;
-    queue: Array<() => void>;
+    queue: Array<(err?: Error) => void>;
     [key: string]: unknown;
 }
 

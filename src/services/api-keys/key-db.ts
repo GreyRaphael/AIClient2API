@@ -73,22 +73,30 @@ function ensureDb(): DatabaseSync {
     }
 
     const database = new DatabaseSync(file);
-
-    if (!isMemory) {
-        try {
-            database.exec('PRAGMA journal_mode = WAL');
-            database.exec('PRAGMA synchronous = NORMAL');
-        } catch (error) {
-            logger.warn(`[API Keys DB] Failed to enable WAL for ${file}: ${(error as Error)?.message || error}`);
+    try {
+        if (!isMemory) {
+            try {
+                database.exec('PRAGMA journal_mode = WAL');
+                database.exec('PRAGMA synchronous = NORMAL');
+            } catch (error) {
+                logger.warn(`[API Keys DB] Failed to enable WAL for ${file}: ${(error as Error)?.message || error}`);
+            }
         }
-    }
-    database.exec('PRAGMA foreign_keys = ON');
-    database.exec('PRAGMA busy_timeout = 5000');
-    database.exec(SCHEMA);
+        database.exec('PRAGMA foreign_keys = ON');
+        database.exec('PRAGMA busy_timeout = 5000');
+        database.exec(SCHEMA);
 
-    db = database;
-    initialized = true;
-    return db;
+        db = database;
+        initialized = true;
+        return db;
+    } catch (error) {
+        try {
+            database.close();
+        } catch { /* noop */ }
+        db = null;
+        initialized = false;
+        throw error;
+    }
 }
 
 /**

@@ -6,6 +6,8 @@ import { initializeUIManagement } from './ui-manager.ts';
 import { initializeAPIManagement } from './api-manager.ts';
 import { createRequestHandler } from '../handlers/request-handler.ts';
 import { shutdownKeyManager } from './api-keys/index.ts';
+import { shutdownStatsManager } from './usage-stats/stats-manager.ts';
+import { closeDatabase as closeUsageCacheDb } from '../ui-modules/usage-cache.ts';
 import { getTLSSidecar } from '../utils/tls-sidecar.ts';
 import { HEALTH_CHECK } from '../utils/constants.ts';
 import { HealthCheckScheduler } from './health-check-scheduler.ts';
@@ -86,8 +88,13 @@ import { getErrorMessage } from '../utils/error.ts';
 // 检测是否作为子进程运行
 const IS_WORKER_PROCESS = process.env.IS_WORKER_PROCESS === 'true';
 
+// Node.js setInterval/setTimeout 的 32 位有符号整数上限，超过会溢出退化为 1ms
+const MAX_TIMER_MS = 2_147_483_647;
+
 // 存储服务器实例，用于优雅关闭
 let serverInstance: import('node:http').Server | null = null;
+let refreshIntervalId: ReturnType<typeof setInterval> | null = null;
+let isShuttingDown = false;
 
 /**
  * 发送消息给主进程
@@ -132,7 +139,21 @@ function setupWorkerCommunication() {
  * 优雅关闭服务器
  */
 async function gracefulShutdown() {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     logger.info('[Server] Initiating graceful shutdown...');
+
+    if (refreshIntervalId) {
+        clearInterval(refreshIntervalId);
+        refreshIntervalId = null;
+    }
+    HealthCheckScheduler.stopTimer();
+
+    try {
+        (getProviderPoolManager() as { dispose?: () => void } | null)?.dispose?.();
+    } catch (err) {
+        logger.error('[Server] Error disposing provider pool manager:', getErrorMessage(err));
+    }
 
     // 关闭令牌管理器数据库与定时器
     try {
@@ -141,22 +162,36 @@ async function gracefulShutdown() {
         logger.error('[Server] Error shutting down API keys manager:', getErrorMessage(err));
     }
 
+    try {
+        shutdownStatsManager();
+    } catch (err) {
+        logger.error('[Server] Error shutting down usage stats manager:', getErrorMessage(err));
+    }
+
+    try {
+        closeUsageCacheDb();
+    } catch (err) {
+        logger.error('[Server] Error closing usage cache database:', getErrorMessage(err));
+    }
+
     // 停止 TLS sidecar
     try {
         await getTLSSidecar().stop();
     } catch { /* ignore */ }
 
     if (serverInstance) {
-        serverInstance.close(() => {
-            logger.info('[Server] HTTP server closed');
-            process.exit(0);
-        });
-
         // 设置超时，防止无限等待
-        setTimeout(() => {
+        const forceExitTimer = setTimeout(() => {
             logger.info('[Server] Shutdown timeout, forcing exit...');
             process.exit(1);
         }, 10000);
+        forceExitTimer.unref?.();
+
+        serverInstance.close(() => {
+            clearTimeout(forceExitTimer);
+            logger.info('[Server] HTTP server closed');
+            process.exit(0);
+        });
     } else {
         process.exit(0);
     }
@@ -298,10 +333,14 @@ async function startServer() {
         }
 
         if (CONFIG.CRON_REFRESH_TOKEN) {
+            const rawMinutes = Number(CONFIG.CRON_NEAR_MINUTES);
+            const safeMinutes = Number.isFinite(rawMinutes) && rawMinutes > 0 ? rawMinutes : 15;
+            const refreshIntervalMs = Math.min(Math.round(safeMinutes * 60 * 1000), MAX_TIMER_MS);
             logger.info(`  • Cron Near Minutes: ${CONFIG.CRON_NEAR_MINUTES}`);
             logger.info(`  • Cron Refresh Token: ${CONFIG.CRON_REFRESH_TOKEN}`);
+            if (refreshIntervalId) clearInterval(refreshIntervalId);
             // 每 CRON_NEAR_MINUTES 分钟执行一次心跳日志和令牌刷新
-            setInterval(heartbeatAndRefreshToken, CONFIG.CRON_NEAR_MINUTES * 60 * 1000);
+            refreshIntervalId = setInterval(heartbeatAndRefreshToken, refreshIntervalMs);
         }
         // 服务器完全启动后,根据配置执行初始健康检查（当 SCHEDULED_HEALTH_CHECK.enabled 开启时由下方 startupRun 统一接管，避免启动时重复执行两次）
         const poolManager = getProviderPoolManager();
@@ -316,23 +355,24 @@ async function startServer() {
         // config-api 在热更新配置时负责启停，双方共享同一份状态，
         // 无需再往 globalThis 上挂函数（那会造成隐式全局污染）。
         if (scheduledConfig?.enabled) {
-            const DEFAULT_INTERVAL = CONFIG.CRON_NEAR_MINUTES * 60 * 1000;
+            const rawCronMinutes = Number(CONFIG.CRON_NEAR_MINUTES);
+            const DEFAULT_INTERVAL = (Number.isFinite(rawCronMinutes) && rawCronMinutes > 0)
+                ? Math.min(Math.round(rawCronMinutes * 60 * 1000), MAX_TIMER_MS)
+                : HEALTH_CHECK.DEFAULT_INTERVAL_MS;
 
             let interval = scheduledConfig.interval;
-            if (typeof interval !== 'number' || interval < HEALTH_CHECK.MIN_INTERVAL_MS) {
+            if (typeof interval !== 'number' || !Number.isFinite(interval) || interval < HEALTH_CHECK.MIN_INTERVAL_MS) {
                 logger.warn(`[ScheduledHealthCheck] Invalid interval ${interval}, using default ${DEFAULT_INTERVAL}`);
                 interval = DEFAULT_INTERVAL;
+            } else {
+                interval = Math.min(interval, MAX_TIMER_MS);
             }
 
             // 启动时运行健康检查
             if (scheduledConfig.startupRun !== false) {
                 logger.info('[ScheduledHealthCheck] Running scheduled health check on startup...');
-                setTimeout(async () => {
-                    try {
-                        await poolManager?.performHealthChecks();
-                    } catch (error) {
-                        logger.error('[ScheduledHealthCheck] Startup run error:', error);
-                    }
+                setTimeout(() => {
+                    void HealthCheckScheduler.runOnce();
                 }, 100);
             }
 

@@ -160,6 +160,7 @@ export const PROVIDER_DEFINITIONS: ProviderDefinition[] = [
     {
         type: MODEL_PROVIDER.TRAE,
         protocolPrefix: MODEL_PROTOCOL_PREFIX.OPENAI,
+        healthCheckModel: 'glm-5.2',
         dynamicModels: true,
         capabilityTtlMs: 60 * 60 * 1000,
         staticModels: [],
@@ -178,6 +179,7 @@ export const PROVIDER_DEFINITIONS: ProviderDefinition[] = [
     {
         type: MODEL_PROVIDER.TRAE_CHAT_V3,
         protocolPrefix: MODEL_PROTOCOL_PREFIX.OPENAI,
+        healthCheckModel: 'glm-5.2',
         dynamicModels: true,
         capabilityTtlMs: 60 * 60 * 1000,
         credentialPathKey: 'TRAE_OAUTH_CREDS_FILE_PATH',

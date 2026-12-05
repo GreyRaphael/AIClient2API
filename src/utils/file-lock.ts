@@ -20,17 +20,20 @@ class FileLockManager {
      * 获取指定路径的锁链
      */
     getLock(filePath: string): Promise<any> {
-        if (!this.locks.has(filePath)) {
-            this.locks.set(filePath, Promise.resolve());
-        }
-        return this.locks.get(filePath) as Promise<any>;
+        return this.locks.get(filePath) ?? Promise.resolve();
     }
 
     /**
-     * 更新指定路径的锁链
+     * 更新指定路径的锁链，并在尾节点 settle 后清理空闲条目
      */
     updateLock(filePath: string, promise: Promise<any>): void {
-        this.locks.set(filePath, promise.then(() => {}).catch(() => {}));
+        const tail = promise.then(() => {}, () => {}).finally(() => {
+            if (this.locks.get(filePath) === tail) {
+                this.locks.delete(filePath);
+                this.currentHolders.delete(filePath);
+            }
+        });
+        this.locks.set(filePath, tail);
     }
 
     /**
@@ -47,6 +50,15 @@ class FileLockManager {
      */
     isHolderValid(filePath: string, id: string): boolean {
         return this.currentHolders.get(filePath) === id;
+    }
+
+    /**
+     * 仅当当前持有者仍是指定 ID 时释放持有者标记
+     */
+    releaseHolder(filePath: string, id: string): void {
+        if (this.currentHolders.get(filePath) === id) {
+            this.currentHolders.delete(filePath);
+        }
     }
 }
 
@@ -103,7 +115,11 @@ export function withFileLock<T>(
                     throw new Error(`Lock on ${lockKey} has been revoked due to timeout or preemption.`);
                 }
             };
-            return await withTimeout(Promise.resolve(callback(checkValidity)), 30000);
+            try {
+                return await withTimeout(Promise.resolve(callback(checkValidity)), 30000);
+            } finally {
+                lockManager.releaseHolder(lockKey, holderId);
+            }
         })
         .catch(err => {
             logger.error(`[FileLock][${lockKey}] Operation failed:`, err?.message || err);
@@ -134,7 +150,7 @@ export function atomicWriteFileSync(filePath: string, data: string | Buffer, opt
         renameSync(tempPath, filePath);
     } catch (error) {
         logger.error(`[FileLock] Atomic write failed for ${filePath}:`, (error as Error).message);
-        if (fd) {
+        if (fd !== null) {
             try { closeSync(fd); } catch (e) {}
         }
         try { unlinkSync(tempPath); } catch (e) {}

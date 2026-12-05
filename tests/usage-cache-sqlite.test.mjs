@@ -5,7 +5,8 @@ globalThis.__MOCK_BASE__ = import.meta.url;
  * 用量缓存管理 (Usage Cache) - SQLite 行级存储测试
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -99,6 +100,83 @@ describe('usage-cache sqlite storage', () => {
         const zed = await usageCache.readProviderUsageCache('zed');
         expect(zed.quota).toBe(100);
         expect(zed.cachedAt).toBe('2026-11-11T09:00:00.000Z');
+    });
+
+    test('初始化配置 busy_timeout=5000 且 PRAGMA/SCHEMA 失败时关闭连接不泄漏', async () => {
+        const usageCache = await import('../src/ui-modules/usage-cache.ts');
+        usageCache.setDatabaseDir(sandbox);
+
+        // 先构造损坏的 db 文件，触发 SCHEMA/PRAGMA 执行异常
+        writeFileSync(path.join(sandbox, 'usage-cache.db'), 'not-a-valid-sqlite-database');
+        const closeSpy = jest.spyOn(DatabaseSync.prototype, 'close');
+        try {
+            // readUsageCache 内部捕获并日志，但 ensureInitialized 必须已关闭损坏句柄
+            const res = await usageCache.readUsageCache();
+            expect(res).toBeNull();
+            expect(closeSpy).toHaveBeenCalled();
+        } finally {
+            closeSpy.mockRestore();
+        }
+
+        // 删除损坏文件后应可重新正常初始化并写入（验证 PRAGMA busy_timeout=5000 且 db 未卡在半初始化状态）
+        rmSync(path.join(sandbox, 'usage-cache.db'), { force: true });
+        const origExec = DatabaseSync.prototype.exec;
+        const execSpy = jest.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (sql) {
+            return origExec.call(this, sql);
+        });
+        try {
+            await usageCache.updateProviderUsageCache('zed', { ok: true });
+            const sqlCalls = execSpy.mock.calls.map(([sql]) => String(sql));
+            expect(sqlCalls.some((s) => s.includes('PRAGMA busy_timeout = 5000'))).toBe(true);
+        } finally {
+            execSpy.mockRestore();
+        }
+        const verify = await usageCache.readProviderUsageCache('zed');
+        expect(verify.ok).toBe(true);
+        usageCache.closeDatabase();
+
+        // 直接打开验证 busy_timeout（在新建库上触发初始化后检查）
+        const checkDb = new DatabaseSync(path.join(sandbox, 'usage-cache.db'));
+        try {
+            const tables = checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='provider_usage_cache'").all();
+            expect(tables).toHaveLength(1);
+        } finally {
+            checkDb.close();
+        }
+    });
+
+    test('事务失败且 ROLLBACK 本身抛错时不覆盖原错误处理流程', async () => {
+        const usageCache = await import('../src/ui-modules/usage-cache.ts');
+        usageCache.setDatabaseDir(sandbox);
+        await usageCache.updateProviderUsageCache('zed', { seed: 1 });
+
+        const origExec = DatabaseSync.prototype.exec;
+        const execSpy = jest.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (sql) {
+            if (String(sql).trim().toUpperCase() === 'ROLLBACK') {
+                throw new Error('rollback failed');
+            }
+            return origExec.call(this, sql);
+        });
+        const origPrepare = DatabaseSync.prototype.prepare;
+        const prepareSpy = jest.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (sql) {
+            if (String(sql).includes('INSERT INTO provider_usage_cache')) {
+                return {
+                    run() {
+                        throw new Error('insert failed');
+                    }
+                };
+            }
+            return origPrepare.call(this, sql);
+        });
+
+        try {
+            // 不应因 ROLLBACK 抛错而引发 unhandledRejection
+            await expect(usageCache.updateProviderUsageCache('zed', { seed: 2 })).resolves.toBeUndefined();
+            await expect(usageCache.writeUsageCache({ providers: { zed: { seed: 3 } } })).resolves.toBeUndefined();
+        } finally {
+            prepareSpy.mockRestore();
+            execSpy.mockRestore();
+        }
     });
 
 });

@@ -7,7 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { CONFIG, normalizeConfiguredProviders } from '../core/config-manager.ts';
-import { serviceInstances } from '../providers/adapter.ts';
+import { getServiceInstanceKey, invalidateServiceAdapter, serviceInstances } from '../providers/adapter.ts';
 import { initApiService, getProviderPoolManager } from '../services/service-manager.ts';
 import { HealthCheckScheduler } from '../services/health-check-scheduler.ts';
 import { getRequestBody } from '../utils/common.ts';
@@ -48,8 +48,17 @@ export async function reloadConfig(providerPoolManager: ProviderPoolManager | nu
             Object.assign(CONFIG, newConfig);
             logger.info('[UI API] Configuration reloaded:');
 
-            // Update initApiService - 清空并重新初始化服务实例
-            Object.keys(serviceInstances).forEach((key: string) => delete serviceInstances[key]);
+            // Update initApiService - 释放并清空旧服务实例（调用 dispose() 防止定时器/Agent 泄漏）
+            for (const key of Object.keys(serviceInstances)) {
+                const instance = serviceInstances[key] as { config?: { MODEL_PROVIDER?: unknown; uuid?: unknown } } | undefined;
+                const provider = instance?.config?.MODEL_PROVIDER;
+                const uuid = instance?.config?.uuid;
+                if (typeof provider === 'string' && typeof uuid === 'string' && uuid && getServiceInstanceKey(provider, uuid) === key) {
+                    invalidateServiceAdapter(provider, uuid);
+                } else {
+                    invalidateServiceAdapter(key);
+                }
+            }
             initApiService(CONFIG);
 
             logger.info('[UI API] Configuration reloaded successfully');

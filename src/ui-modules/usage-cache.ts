@@ -65,13 +65,24 @@ function ensureInitialized(): DatabaseSync {
     }
 
     const dbFile = getDbFile();
-    db = new DatabaseSync(dbFile);
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = NORMAL;');
-    db.exec(SCHEMA);
+    const database = new DatabaseSync(dbFile);
+    try {
+        database.exec('PRAGMA journal_mode = WAL;');
+        database.exec('PRAGMA synchronous = NORMAL;');
+        database.exec('PRAGMA busy_timeout = 5000;');
+        database.exec(SCHEMA);
 
-    initialized = true;
-    return db;
+        db = database;
+        initialized = true;
+        return db;
+    } catch (error) {
+        try {
+            database.close();
+        } catch { /* noop */ }
+        db = null;
+        initialized = false;
+        throw error;
+    }
 }
 
 /**
@@ -123,7 +134,9 @@ export async function updateProviderUsageCache(providerType: string, usageData: 
             metaStmt.run('timestamp', now);
             database.exec('COMMIT');
         } catch (err) {
-            database.exec('ROLLBACK');
+            try {
+                database.exec('ROLLBACK');
+            } catch { /* noop */ }
             throw err;
         }
     } catch (caught) {
@@ -198,7 +211,9 @@ export async function writeUsageCache(usageData: DynamicPayload): Promise<void> 
             metaStmt.run('timestamp', now);
             database.exec('COMMIT');
         } catch (err) {
-            database.exec('ROLLBACK');
+            try {
+                database.exec('ROLLBACK');
+            } catch { /* noop */ }
             throw err;
         }
     } catch (caught) {

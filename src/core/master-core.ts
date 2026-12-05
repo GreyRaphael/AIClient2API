@@ -35,6 +35,17 @@ const __dirname = typeof import.meta.dirname === 'string'
 
 // 子进程实例
 let workerProcess: ChildProcess | null = null;
+let manualStopRequested = false;
+const stoppedChildren = new WeakSet<ChildProcess>();
+let pendingRestartTimer: ReturnType<typeof setTimeout> | null = null;
+let masterServer: http.Server | null = null;
+
+function clearPendingRestartTimer(): void {
+    if (pendingRestartTimer) {
+        clearTimeout(pendingRestartTimer);
+        pendingRestartTimer = null;
+    }
+}
 
 // 子进程状态
 let workerStatus: DynamicPayload = {
@@ -178,50 +189,55 @@ function isLocalOrigin(origin: string): boolean {
 /**
  * 启动子进程
  */
-function startWorker() {
+export function startWorker() {
+    clearPendingRestartTimer();
     if (workerProcess) {
         logger.info('[Master] Worker process already running, PID:', workerProcess.pid);
         return;
     }
 
+    manualStopRequested = false;
     logger.info('[Master] Starting worker process...');
     logger.info('[Master] Worker script:', config.workerScript);
     logger.info('[Master] Worker args:', config.args.join(' '));
 
-    workerProcess = fork(config.workerScript, config.args, {
+    const target = fork(config.workerScript, config.args, {
         stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
         env: {
             ...process.env,
             IS_WORKER_PROCESS: 'true'
         }
     });
+    workerProcess = target;
 
-    workerStatus.pid = workerProcess.pid;
+    workerStatus.pid = target.pid;
     workerStatus.startTime = new Date().toISOString();
 
-    logger.info('[Master] Worker process started, PID:', workerProcess.pid);
+    logger.info('[Master] Worker process started, PID:', target.pid);
 
     // 监听子进程消息
-    workerProcess.on('message', (message: DynamicPayload) => {
+    target.on('message', (message: DynamicPayload) => {
         logger.info('[Master] Received message from worker:', message);
         handleWorkerMessage(message);
     });
 
     // 监听子进程退出
-    workerProcess.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+    target.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
         logger.info(`[Master] Worker process exited with code ${code}, signal ${signal}`);
-        workerProcess = null;
-        workerStatus.pid = null;
+        if (workerProcess === target) {
+            workerProcess = null;
+            workerStatus.pid = null;
+        }
 
-        // 如果不是主动重启导致的退出，尝试自动重启
-        if (!workerStatus.isRestarting && code !== 0) {
+        // 如果不是主动重启或手动停止导致的异常退出，尝试自动重启
+        if (!workerStatus.isRestarting && !manualStopRequested && !stoppedChildren.has(target) && code !== 0) {
             logger.info('[Master] Worker crashed, attempting auto-restart...');
             scheduleRestart();
         }
     });
 
     // 监听子进程错误
-    workerProcess.on('error', (error: Error) => {
+    target.on('error', (error: Error) => {
         logger.error('[Master] Worker process error:', error.message);
     });
 }
@@ -231,38 +247,72 @@ function startWorker() {
  * @param {boolean} graceful - 是否优雅关闭
  * @returns {Promise<void>}
  */
-function stopWorker(graceful = true): Promise<void> {
+export function stopWorker(graceful = true): Promise<void> {
     return new Promise<void>((resolve) => {
-        if (!workerProcess) {
+        const target = workerProcess;
+        if (!target) {
             logger.info('[Master] No worker process to stop');
             resolve();
             return;
         }
 
-        logger.info('[Master] Stopping worker process, PID:', workerProcess.pid);
+        manualStopRequested = true;
+        stoppedChildren.add(target);
+        logger.info('[Master] Stopping worker process, PID:', target.pid);
 
-        const timeout = setTimeout(() => {
-            if (workerProcess) {
-                logger.info('[Master] Force killing worker process...');
-                workerProcess.kill('SIGKILL');
+        let settled = false;
+        let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            if (killFallbackTimer) clearTimeout(killFallbackTimer);
+            if (workerProcess === target) {
+                workerProcess = null;
+                workerStatus.pid = null;
             }
             resolve();
+        };
+
+        const timeout = setTimeout(() => {
+            logger.info('[Master] Force killing worker process...');
+            try {
+                target.kill('SIGKILL');
+            } catch { /* already exited */ }
+            // 给 OS 短暂窗口派发 SIGKILL 的 exit 事件；超时则清掉陈旧引用避免 restartWorker 跳过拉起
+            killFallbackTimer = setTimeout(() => {
+                logger.warn('[Master] Worker did not emit exit after SIGKILL, clearing stale reference');
+                finish();
+            }, 1000);
+            killFallbackTimer.unref?.();
         }, 5000); // 5秒超时后强制杀死
 
-        workerProcess.once('exit', () => {
-            clearTimeout(timeout);
-            workerProcess = null;
-            workerStatus.pid = null;
+        target.once('exit', () => {
             logger.info('[Master] Worker process stopped');
-            resolve();
+            finish();
         });
 
         if (graceful) {
             // 发送优雅关闭信号
-            workerProcess.send({ type: 'shutdown' });
-            workerProcess.kill('SIGTERM');
+            if (target.connected) {
+                try {
+                    target.send({ type: 'shutdown' });
+                } catch (err) {
+                    logger.warn('[Master] Failed to send shutdown message to worker:', err instanceof Error ? err.message : String(err));
+                }
+            }
+            try {
+                target.kill('SIGTERM');
+            } catch {
+                finish();
+            }
         } else {
-            workerProcess.kill('SIGKILL');
+            try {
+                target.kill('SIGKILL');
+            } catch {
+                finish();
+            }
         }
     });
 }
@@ -271,12 +321,13 @@ function stopWorker(graceful = true): Promise<void> {
  * 重启子进程
  * @returns {Promise<Object>}
  */
-async function restartWorker() {
+export async function restartWorker() {
     if (workerStatus.isRestarting) {
         logger.info('[Master] Restart already in progress');
         return { success: false, message: 'Restart already in progress' };
     }
 
+    clearPendingRestartTimer();
     workerStatus.isRestarting = true;
     workerStatus.restartCount++;
     workerStatus.lastRestartTime = new Date().toISOString();
@@ -311,7 +362,8 @@ async function restartWorker() {
 /**
  * 计划重启（用于崩溃后自动重启）
  */
-function scheduleRestart() {
+export function scheduleRestart() {
+    clearPendingRestartTimer();
     if (workerStatus.restartCount >= config.maxRestartAttempts) {
         logger.error('[Master] Max restart attempts reached, giving up');
         return;
@@ -320,8 +372,9 @@ function scheduleRestart() {
     const delay = Math.min(config.restartDelay * Math.pow(2, workerStatus.restartCount), 30000);
     logger.info(`[Master] Scheduling restart in ${delay}ms...`);
 
-    setTimeout(() => {
-        restartWorker();
+    pendingRestartTimer = setTimeout(() => {
+        pendingRestartTimer = null;
+        void restartWorker();
     }, delay);
 }
 
@@ -436,6 +489,7 @@ export async function handleMasterRequest(req: IncomingMessage, res: ServerRespo
     // 停止端点
     if (method === 'POST' && path === '/master/stop') {
         logger.info('[Master] Stop requested via API');
+        clearPendingRestartTimer();
         await stopWorker(true);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, message: 'Worker stopped' }));
@@ -475,7 +529,7 @@ export async function handleMasterRequest(req: IncomingMessage, res: ServerRespo
 /**
  * 创建主进程管理 HTTP 服务器
  */
-function createMasterServer() {
+export function createMasterServer() {
     // 兜底：handleMasterRequest 是 async 函数，未捕获的异常会变成 unhandledRejection
     // 并让请求挂起（客户端只能等 socket 超时）。这里统一转成 500，保证任何情况下都有响应。
     const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -513,24 +567,29 @@ function createMasterServer() {
         logger.info(`  POST /master/start   - Start worker process`);
     });
 
+    masterServer = server;
     return server;
 }
 
 /**
  * 处理进程信号
  */
-function setupSignalHandlers() {
-    // 优雅关闭
-    process.on('SIGTERM', async () => {
-        logger.info('[Master] Received SIGTERM, shutting down...');
+export function setupSignalHandlers() {
+    const shutdownMaster = async (signalName: string) => {
+        logger.info(`[Master] Received ${signalName}, shutting down...`);
+        clearPendingRestartTimer();
+        masterServer?.close?.();
         await stopWorker(true);
         process.exit(0);
+    };
+
+    // 优雅关闭
+    process.on('SIGTERM', () => {
+        void shutdownMaster('SIGTERM');
     });
 
-    process.on('SIGINT', async () => {
-        logger.info('[Master] Received SIGINT, shutting down...');
-        await stopWorker(true);
-        process.exit(0);
+    process.on('SIGINT', () => {
+        void shutdownMaster('SIGINT');
     });
 
     // 未捕获的异常
@@ -554,6 +613,8 @@ function setupSignalHandlers() {
 
         if (process.env.MASTER_EXIT_ON_FATAL === '1') {
             logger.error('[Master] MASTER_EXIT_ON_FATAL=1, exiting for supervisor restart');
+            clearPendingRestartTimer();
+            masterServer?.close?.();
             void stopWorker(true).finally(() => process.exit(1));
         }
     });

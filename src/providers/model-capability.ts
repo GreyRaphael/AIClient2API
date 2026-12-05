@@ -492,15 +492,15 @@ function bumpRefreshGeneration(key: string): number {
     return next;
 }
 
-async function resolveAdapterForNode(providerType: string, nodeConfig: DynamicPayload, globalConfig: DynamicPayload | null): Promise<DynamicPayload> {
-    const { getServiceAdapter } = await import('./adapter.ts');
+async function resolveAdapterForNode(providerType: string, nodeConfig: DynamicPayload, globalConfig: DynamicPayload | null, transient = false): Promise<DynamicPayload> {
+    const { getServiceAdapter, createTransientServiceAdapter } = await import('./adapter.ts');
     const config: DynamicPayload = {
         ...(globalConfig || CONFIG),
         ...(nodeConfig || {}),
         MODEL_PROVIDER: providerType
     };
     delete config.providerPools;
-    return getServiceAdapter(config);
+    return transient ? createTransientServiceAdapter(config) : getServiceAdapter(config);
 }
 
 /**
@@ -575,8 +575,15 @@ export async function refreshNodeCapability(
     const isStaleRun = () => getCapabilityStore() !== store || (refreshGenerations.get(key) ?? 0) !== myGeneration;
 
     const refreshPromise = (async () => {
+        let transientAdapter: { dispose?: () => unknown } | null = null;
         try {
-            const resolvedAdapter = adapter || await resolveAdapterForNode(providerType, nodeConfig, globalConfig);
+            let resolvedAdapter = adapter;
+            if (!resolvedAdapter) {
+                resolvedAdapter = await resolveAdapterForNode(providerType, nodeConfig, globalConfig, dryRun);
+                if (dryRun) {
+                    transientAdapter = resolvedAdapter;
+                }
+            }
             if (!resolvedAdapter || typeof resolvedAdapter.getNodeAvailableModels !== 'function') {
                 return existing;
             }
@@ -689,6 +696,7 @@ export async function refreshNodeCapability(
             }
             return failureEntry;
         } finally {
+            await transientAdapter?.dispose?.();
             if (!dryRun && inFlightRefreshes.get(key) === refreshPromise) {
                 inFlightRefreshes.delete(key);
             }

@@ -648,6 +648,34 @@ export function isRegisteredProvider(provider: string): boolean {
     return false;
 }
 
+function resolveAdapterClass(provider: string): AdapterConstructor {
+    let AdapterClass = adapterRegistry.get(provider);
+
+    // 如果没找到精确匹配，尝试通过前缀查找 (例如 openai-custom-1 -> openai-custom)
+    if (!AdapterClass) {
+        for (const [key, value] of adapterRegistry.entries()) {
+            if (provider === key || provider.startsWith(key + '-')) {
+                AdapterClass = value;
+                break;
+            }
+        }
+    }
+
+    if (!AdapterClass) {
+        throw new Error(`Unsupported model provider: ${provider}`);
+    }
+    return AdapterClass;
+}
+
+/**
+ * 创建临时（非缓存）服务适配器，用于 dry-run 等一次性探测，不读写 serviceInstances。
+ */
+export function createTransientServiceAdapter(config: Record<string, unknown>): ApiServiceAdapter {
+    const provider = String(config.MODEL_PROVIDER);
+    const AdapterClass = resolveAdapterClass(provider);
+    return new AdapterClass(config);
+}
+
 // 服务适配器工厂
 export function getServiceAdapter(config: DynamicPayload): ApiServiceAdapter {
     const customNameDisplay = config.customName ? ` (${config.customName})` : '';
@@ -656,23 +684,8 @@ export function getServiceAdapter(config: DynamicPayload): ApiServiceAdapter {
     const providerKey = getServiceInstanceKey(provider, config.uuid);
 
     if (!serviceInstances[providerKey]) {
-        let AdapterClass = adapterRegistry.get(provider);
-
-        // 如果没找到精确匹配，尝试通过前缀查找 (例如 openai-custom-1 -> openai-custom)
-        if (!AdapterClass) {
-            for (const [key, value] of adapterRegistry.entries()) {
-                if (provider === key || provider.startsWith(key + '-')) {
-                    AdapterClass = value;
-                    break;
-                }
-            }
-        }
-
-        if (AdapterClass) {
-            serviceInstances[providerKey] = new AdapterClass(config);
-        } else {
-            throw new Error(`Unsupported model provider: ${provider}`);
-        }
+        const AdapterClass = resolveAdapterClass(provider);
+        serviceInstances[providerKey] = new AdapterClass(config);
     }
     return serviceInstances[providerKey];
 }

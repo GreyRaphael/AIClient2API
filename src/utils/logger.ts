@@ -247,17 +247,21 @@ class Logger {
                 const ext = path.extname(this.currentLogFile);
                 const basename = path.basename(this.currentLogFile, ext);
                 const newName = path.join(this.config.logDir, `${basename}-${timestamp}${ext}`);
-                fs.renameSync(this.currentLogFile, newName);
+                try {
+                    fs.renameSync(this.currentLogFile, newName);
 
-                // 轮转后新文件从 0 开始，重置本地字节基线
-                this.bytesAtStreamOpen = 0;
-                this.writtenBytes = 0;
-
-                // 重新创建日志流
-                this.logStream = fs.createWriteStream(this.currentLogFile, { flags: 'a' });
-                this.logStream.on('error', (err: Error) => {
-                    console.error('[Logger] Failed to write to log file:', err.message);
-                });
+                    // 轮转后新文件从 0 开始，重置本地字节基线
+                    this.bytesAtStreamOpen = 0;
+                    this.writtenBytes = 0;
+                } finally {
+                    // 重新创建日志流（rename 失败时也要恢复流，避免永久丢失文件日志）
+                    if (!this.logStream || this.logStream.destroyed || this.logStream.writableEnded) {
+                        this.logStream = fs.createWriteStream(this.currentLogFile, { flags: 'a' });
+                        this.logStream.on('error', (err: Error) => {
+                            console.error('[Logger] Failed to write to log file:', err.message);
+                        });
+                    }
+                }
 
                 // 清理旧日志文件
                 this.cleanupOldLogs();
@@ -359,11 +363,19 @@ class Logger {
 
             const files = fs.readdirSync(this.config.logDir)
                 .filter(file => file.startsWith('app-') && file.endsWith('.log'))
-                .map(file => ({
-                    name: file,
-                    path: path.join(this.config.logDir, file),
-                    time: fs.statSync(path.join(this.config.logDir, file)).mtime.getTime()
-                }))
+                .map(file => {
+                    const filePath = path.join(this.config.logDir, file);
+                    try {
+                        return {
+                            name: file,
+                            path: filePath,
+                            time: fs.statSync(filePath).mtime.getTime()
+                        };
+                    } catch {
+                        return null;
+                    }
+                })
+                .filter((entry): entry is { name: string; path: string; time: number } => entry !== null)
                 .sort((a, b) => b.time - a.time);
 
             // 保留最新的 maxFiles 个文件，删除其他的
@@ -399,6 +411,8 @@ class Logger {
 
             // 清空文件内容
             fs.writeFileSync(this.currentLogFile, '');
+            this.bytesAtStreamOpen = 0;
+            this.writtenBytes = 0;
 
             // 重新创建日志流
             this.logStream = fs.createWriteStream(this.currentLogFile, { flags: 'a' });

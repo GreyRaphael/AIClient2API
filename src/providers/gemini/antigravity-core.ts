@@ -2,15 +2,14 @@ import { atomicWriteFile } from '../../utils/file-lock.ts';
 import { OAuth2Client } from 'google-auth-library';
 import logger from '../../utils/logger.ts';
 import { sleep } from '../../utils/sleep.ts';
-import * as http from 'http';
-import * as https from 'https';
+import type { Agent } from 'http';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { StringDecoder } from 'node:string_decoder';
 import type { Readable } from 'node:stream';
 import open from '../../utils/open-browser.ts';
-import { configureTLSSidecar, getProxyConfigForProvider, getGoogleAuthProxyConfig, isTLSSidecarEnabledForProvider } from '../../utils/proxy-utils.ts';
+import { configureTLSSidecar, getKeepAliveAgents, getGoogleAuthProxyConfig, isTLSSidecarEnabledForProvider } from '../../utils/proxy-utils.ts';
 import { formatExpiryTime, formatExpiryLog, normalizeProviderErrorMessage, MODEL_PROVIDER } from '../../utils/common.ts';
 import { getProviderModels } from '../provider-models.ts';
 import { handleGeminiAntigravityOAuth } from '../../auth/gemini-oauth.ts';
@@ -340,8 +339,8 @@ const ANTIGRAVITY_RAW_FALLBACK_MAX_LINES = 20000;
 const ANTIGRAVITY_ERROR_BODY_MAX_BYTES = 1024 * 1024;
 
 export class AntigravityApiService {
-    httpAgent: http.Agent;
-    httpsAgent: https.Agent;
+    httpAgent: Agent;
+    httpsAgent: Agent;
     availableModels: string[];
     isInitialized: boolean;
     config: AntigravityServiceConfig;
@@ -353,27 +352,12 @@ export class AntigravityApiService {
     projectId: string | undefined;
     uuid: string | null;
     baseURLs: string[];
-    proxyConfig: unknown;
     authClient: OAuth2Client;
     accountEmail: string | null = null;
     tierId: string | null = null;
     upstreamModelMetadata: DynamicPayload = {};
 
     constructor(config: AntigravityServiceConfig) {
-        // 配置 HTTP/HTTPS agent 限制连接池大小，避免资源泄漏
-        this.httpAgent = new http.Agent({
-            keepAlive: true,
-            maxSockets: 100,
-            maxFreeSockets: 5,
-            timeout: 120000,
-        });
-        this.httpsAgent = new https.Agent({
-            keepAlive: true,
-            maxSockets: 100,
-            maxFreeSockets: 5,
-            timeout: 120000,
-        });
-
         this.availableModels = [];
         this.isInitialized = false;
 
@@ -393,8 +377,9 @@ export class AntigravityApiService {
         // 多环境降级顺序
         this.baseURLs = this.getBaseURLFallbackOrder(config);
 
-        // 保存代理配置供后续使用
-        this.proxyConfig = getProxyConfigForProvider(config, config.MODEL_PROVIDER || MODEL_PROVIDER.ANTIGRAVITY);
+        const { httpAgent, httpsAgent } = getKeepAliveAgents(config, this.baseURLs[0]);
+        this.httpAgent = httpAgent;
+        this.httpsAgent = httpsAgent;
 
         // 检查是否需要使用代理
         const proxyConfig = getGoogleAuthProxyConfig(config, config.MODEL_PROVIDER || MODEL_PROVIDER.ANTIGRAVITY);
@@ -592,12 +577,14 @@ export class AntigravityApiService {
 
         // 等待 OAuth 回调完成并读取保存的凭据
         return new Promise<DynamicPayload>((resolve, reject) => {
+            let timeoutTimer: ReturnType<typeof setTimeout>;
             const checkInterval = setInterval(async () => {
                 try {
                     const data = await fs.readFile(credPath, 'utf8');
                     const credentials = JSON.parse(data);
                     if (credentials.access_token) {
                         clearInterval(checkInterval);
+                        clearTimeout(timeoutTimer);
                         logger.info('[Antigravity Auth] New token obtained successfully.');
                         resolve(credentials);
                     }
@@ -607,10 +594,11 @@ export class AntigravityApiService {
             }, 1000);
 
             // 设置超时（5分钟）
-            setTimeout(() => {
+            timeoutTimer = setTimeout(() => {
                 clearInterval(checkInterval);
                 reject(new Error('[Antigravity Auth] OAuth 授权超时'));
             }, 5 * 60 * 1000);
+            timeoutTimer.unref?.();
         });
     }
 
@@ -770,6 +758,7 @@ export class AntigravityApiService {
                     body: JSON.stringify(this.projectId ? { project: this.projectId } : {})
                 };
 
+                this._applySidecar(requestOptions);
                 const res = await this.authClient.request(requestOptions);
                 if (res.data) {
                     const modelData = res.data as DynamicPayload;

@@ -1,4 +1,4 @@
-import { getServiceAdapter, serviceInstances } from '../providers/adapter.ts';
+import { getRegisteredProviders, getServiceAdapter, getServiceInstanceKey, invalidateServiceAdapter, serviceInstances } from '../providers/adapter.ts';
 import logger from '../utils/logger.ts';
 import { ProviderPoolManager } from '../providers/provider-pool-manager.ts';
 import * as fs from 'fs';
@@ -18,6 +18,58 @@ export { autoLinkProviderConfigs } from './provider-config-linker.ts';
 
 // 注意：isValidOAuthCredentials 已移至 provider-utils.js 公共模块
 
+function collectPoolKeys(pools: Record<string, unknown> | null | undefined): Map<string, { providerType: string; uuid: string }> {
+    const keys = new Map<string, { providerType: string; uuid: string }>();
+    if (!pools || typeof pools !== 'object') return keys;
+    for (const [providerType, entries] of Object.entries(pools)) {
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+            const uuid = (entry as { uuid?: unknown } | null)?.uuid;
+            if (typeof uuid === 'string' && uuid) {
+                keys.set(getServiceInstanceKey(providerType, uuid), { providerType, uuid });
+            }
+        }
+    }
+    return keys;
+}
+
+function evictStalePoolAdapters(
+    previousPools: Record<string, unknown> | null | undefined,
+    nextPools: Record<string, unknown> | null | undefined
+): void {
+    const activeKeys = collectPoolKeys(nextPools);
+
+    // 1. 依据旧池快照精准驱逐被移除的 <provider><uuid> 实例
+    for (const [key, { providerType, uuid }] of collectPoolKeys(previousPools)) {
+        if (!activeKeys.has(key) && serviceInstances[key]) {
+            invalidateServiceAdapter(providerType, uuid);
+        }
+    }
+
+    // 2. 兜底扫描 serviceInstances：清理孤立的 <provider><uuid> 池实例，同时保留非池单例
+    const knownProviders = Array.from(new Set([
+        ...getRegisteredProviders(),
+        ...Object.keys(nextPools || {})
+    ])).sort((a, b) => b.length - a.length);
+
+    for (const key of Object.keys(serviceInstances)) {
+        if (activeKeys.has(key)) continue;
+
+        const instanceConfig = (serviceInstances[key] as { config?: { MODEL_PROVIDER?: unknown; uuid?: unknown } } | undefined)?.config;
+        if (typeof instanceConfig?.uuid === 'string' && instanceConfig.uuid && typeof instanceConfig.MODEL_PROVIDER === 'string') {
+            invalidateServiceAdapter(instanceConfig.MODEL_PROVIDER, instanceConfig.uuid);
+            continue;
+        }
+
+        const matchedProvider = knownProviders.find((p) => key.startsWith(p) && key.length > p.length);
+        if (!matchedProvider) continue;
+        const suffix = key.slice(matchedProvider.length);
+        // 非池自定义变体采用 `provider-suffix`（如 openai-custom-1），池节点 uuid 直接拼接在 provider 后
+        if (suffix.startsWith('-')) continue;
+        invalidateServiceAdapter(matchedProvider, suffix);
+    }
+}
+
 /**
  * Initialize API services and provider pool manager
  * @param {Object} config - The server configuration
@@ -27,6 +79,9 @@ export async function initApiService(config: Record<string, any>, isReady = fals
 
     // Initialize or update ProviderPoolManager
     let providerPoolManager = getProviderPoolManager();
+    const previousPools = providerPoolManager?.providerPools as Record<string, unknown> | undefined;
+    evictStalePoolAdapters(previousPools, config.providerPools as Record<string, unknown> | undefined);
+
     if (providerPoolManager) {
         providerPoolManager.providerPools = config.providerPools || {};
         providerPoolManager.initializeProviderStatus();

@@ -25,6 +25,7 @@ jest.mock('axios', () => {
 
 import {
     CodexApiServiceAdapter,
+    createTransientServiceAdapter,
     getServiceAdapter,
     invalidateServiceAdapter,
     serviceInstances
@@ -66,5 +67,27 @@ describe('adapter disposal releases provider resources', () => {
     test('基础适配器的 dispose() 是空操作（不强制子类实现）', () => {
         const adapter = new CodexApiServiceAdapter({ OPENAI_API_KEY: 'k', uuid: 'y' });
         expect(() => adapter.dispose()).not.toThrow();
+    });
+
+    test('createTransientServiceAdapter 创建临时实例且不读写 serviceInstances', () => {
+        const config = {
+            MODEL_PROVIDER: 'openai-codex-oauth',
+            OPENAI_API_KEY: 'test-key',
+            OPENAI_BASE_URL: 'https://example.invalid',
+            uuid: 'transient-node'
+        };
+
+        const transientA = createTransientServiceAdapter(config);
+        const transientB = createTransientServiceAdapter(config);
+
+        expect(transientA).toBeInstanceOf(CodexApiServiceAdapter);
+        expect(transientB).toBeInstanceOf(CodexApiServiceAdapter);
+        expect(transientA).not.toBe(transientB);
+        expect(serviceInstances['openai-codex-oauthtransient-node']).toBeUndefined();
+
+        transientA.dispose();
+        transientB.dispose();
+        expect(transientA.codexApiService.cleanupInterval).toBeNull();
+        expect(transientB.codexApiService.cleanupInterval).toBeNull();
     });
 });

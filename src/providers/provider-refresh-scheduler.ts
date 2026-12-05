@@ -21,6 +21,7 @@ export class ProviderRefreshScheduler {
     refreshBufferQueues: Record<string, Map<string, RefreshBufferEntry>>;
     refreshBufferTimers: Record<string, NodeJS.Timeout>;
     bufferDelay: number;
+    private disposed: boolean;
     private readonly getHealthyCount: ProviderRefreshSchedulerOptions['getHealthyCount'];
     private readonly getDisplayName: ProviderRefreshSchedulerOptions['getDisplayName'];
     private readonly log: ProviderRefreshSchedulerOptions['log'];
@@ -41,9 +42,11 @@ export class ProviderRefreshScheduler {
         this.refreshQueues = {};
         this.refreshBufferQueues = {};
         this.refreshBufferTimers = {};
+        this.disposed = false;
     }
 
     enqueue(providerType: string, providerStatus: ProviderStatus, force: boolean = false) {
+        if (this.disposed) return;
         const uuid = providerStatus.uuid;
 
         // 如果节点被禁用，不进行刷新
@@ -110,6 +113,7 @@ export class ProviderRefreshScheduler {
      * @private
      */
     flushBuffer(providerType: string) {
+        if (this.disposed) return;
         const bufferQueue = this.refreshBufferQueues[providerType];
         if (!bufferQueue || bufferQueue.size === 0) {
             return;
@@ -135,6 +139,7 @@ export class ProviderRefreshScheduler {
      * @private
      */
     enqueueImmediate(providerType: string, providerStatus: ProviderStatus, force: boolean = false) {
+        if (this.disposed) return;
         const uuid = providerStatus.uuid;
 
         // 再次检查是否已经在刷新中（防止并发问题）
@@ -164,6 +169,7 @@ export class ProviderRefreshScheduler {
                 this.log('error', `Failed to process refresh for node ${this.getDisplayName(providerStatus.config)}: ${getErrorMessage(err)}`);
             } finally {
                 this.refreshingUuids.delete(uuid);
+                if (this.disposed) return;
 
                 // 再次获取当前队列引用
                 const currentQueue = this.refreshQueues[providerType];
@@ -255,6 +261,27 @@ export class ProviderRefreshScheduler {
                 tryStartProviderQueue();
             });
         }
+    }
+
+    dispose(): void {
+        this.disposed = true;
+        for (const providerType of Object.keys(this.refreshBufferTimers)) {
+            clearTimeout(this.refreshBufferTimers[providerType]);
+            delete this.refreshBufferTimers[providerType];
+        }
+        for (const providerType of Object.keys(this.refreshBufferQueues)) {
+            this.refreshBufferQueues[providerType].clear();
+            delete this.refreshBufferQueues[providerType];
+        }
+        this.globalRefreshWaiters.length = 0;
+        for (const providerType of Object.keys(this.refreshQueues)) {
+            const queue = this.refreshQueues[providerType];
+            queue.waitingTasks.length = 0;
+            queue.waitingForGlobalSlot = false;
+            delete this.refreshQueues[providerType];
+        }
+        this.refreshingUuids.clear();
+        this.activeProviderRefreshes = 0;
     }
 
 }

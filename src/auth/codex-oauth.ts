@@ -174,6 +174,20 @@ function closeActiveServer(provider: string, port: number | null = null): Promis
     return closeSharedActiveServer(provider, port, activeServers, '[Codex Auth]');
 }
 
+function cleanupCodexOAuthServer(server: http.Server | null | undefined): void {
+    if (server) {
+        try {
+            server.removeAllListeners('auth-success');
+            server.removeAllListeners('auth-error');
+            server.close();
+        } catch (_) {}
+    }
+    const active = activeServers.get('openai-codex-oauth');
+    if (!server || (active && active.server === server)) {
+        activeServers.delete('openai-codex-oauth');
+    }
+}
+
 function sanitizeCodexCredentialFilenamePart(value: unknown): string {
     // 唯一实现在 oauth-shared，三个 OAuth 实现原本各复制了一份
     return sanitizeCredentialFilenamePart(value);
@@ -299,10 +313,11 @@ export class CodexAuth {
         logger.info(`${CODEX_OAUTH_CONFIG.logPrefix} Email: ${credentials.email}`);
         logger.info(`${CODEX_OAUTH_CONFIG.logPrefix} Account ID: ${credentials.account_id}`);
 
-        // 关闭服务器
+        // 关闭服务器并清理活动记录
         if (this.server) {
-            this.server.close();
+            const server = this.server;
             this.server = null;
+            cleanupCodexOAuthServer(server);
         }
 
         return {
@@ -384,10 +399,16 @@ export class CodexAuth {
                             </html>
                         `);
                         server.emit('auth-success', { code, state });
+                    } else {
+                        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                        res.end('Bad Request');
                     }
                 } else if (req.url === '/success') {
                     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
                     res.end('<h1>Success!</h1>');
+                } else {
+                    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+                    res.end('Not Found');
                 }
             });
 
@@ -883,17 +904,25 @@ export async function handleCodexOAuth(currentConfig: CodexAuthConfig, _options:
             }
             
             if (pollCount >= maxPollCount && !isCompleted) {
-                if (pollTimer) clearInterval(pollTimer);
+                isCompleted = true;
+                if (pollTimer) {
+                    clearInterval(pollTimer);
+                    pollTimer = null;
+                }
+                session.pollTimer = null;
                 const totalSeconds = (maxPollCount * pollInterval) / 1000;
                 logger.info(`[Codex Auth] Polling timeout (${totalSeconds}s), releasing session for next authorization`);
-                
-                // 清理会话
-                if (getCodexOAuthSessions().has(sessionId)) {
-                    getCodexOAuthSessions().delete(sessionId);
+
+                // 清理会话与回调服务器
+                getCodexOAuthSessions().delete(sessionId);
+                cleanupCodexOAuthServer(session.server);
+                if (auth.server === session.server) {
+                    auth.server = null;
                 }
             }
         }, pollInterval);
-        
+        pollTimer.unref?.();
+
         // 将 pollTimer 存储到会话中
         session.pollTimer = pollTimer;
 
@@ -902,19 +931,21 @@ export async function handleCodexOAuth(currentConfig: CodexAuthConfig, _options:
             isCompleted = true;
             if (pollTimer) {
                 clearInterval(pollTimer);
+                pollTimer = null;
             }
-            
+            session.pollTimer = null;
+
             try {
                 logger.info('[Codex Auth] Received auth callback, completing OAuth flow...');
-                
-                const session = getCodexOAuthSessions().get(sessionId);
-                if (!session) {
+
+                const currentSession = getCodexOAuthSessions().get(sessionId);
+                if (!currentSession) {
                     logger.error('[Codex Auth] Session not found');
                     return;
                 }
 
                 // 完成 OAuth 流程
-                const credentials = await auth.completeOAuthFlow(result.code, result.state, session.state, session.pkce);
+                const credentials = await auth.completeOAuthFlow(result.code, result.state, currentSession.state, currentSession.pkce);
 
                 // 清理会话
                 getCodexOAuthSessions().delete(sessionId);
@@ -939,13 +970,19 @@ export async function handleCodexOAuth(currentConfig: CodexAuthConfig, _options:
                 logger.info('[Codex Auth] OAuth flow completed successfully');
             } catch (error) {
                 logger.error('[Codex Auth] Failed to complete OAuth flow:', getErrorMessage(error));
-                
+
                 // 广播认证失败事件
                 broadcastEvent('oauth_error', {
                     provider: 'openai-codex-oauth',
                     error: getErrorMessage(error),
                     timestamp: new Date().toISOString()
                 });
+            } finally {
+                getCodexOAuthSessions().delete(sessionId);
+                cleanupCodexOAuthServer(server);
+                if (auth.server === server) {
+                    auth.server = null;
+                }
             }
         });
 
@@ -954,11 +991,17 @@ export async function handleCodexOAuth(currentConfig: CodexAuthConfig, _options:
             isCompleted = true;
             if (pollTimer) {
                 clearInterval(pollTimer);
+                pollTimer = null;
             }
-            
+            session.pollTimer = null;
+
             logger.error('[Codex Auth] Auth error:', getErrorMessage(error));
             getCodexOAuthSessions().delete(sessionId);
-            
+            cleanupCodexOAuthServer(server);
+            if (auth.server === server) {
+                auth.server = null;
+            }
+
             broadcastEvent('oauth_error', {
                 provider: 'openai-codex-oauth',
                 error: getErrorMessage(error),
@@ -1020,15 +1063,25 @@ export async function handleCodexOAuthCallback(code: string, state: string) {
         if (!session) {
             throw new Error('Invalid or expired OAuth session');
         }
-        const { auth, state: expectedState, pkce } = session;
+        const { auth, state: expectedState, pkce, server } = session;
+        if (session.pollTimer) {
+            clearInterval(session.pollTimer);
+            session.pollTimer = null;
+        }
 
         logger.info('[Codex Auth] Processing OAuth callback...');
 
-        // 完成 OAuth 流程
-        const result = await auth.completeOAuthFlow(code, state, expectedState, pkce);
-
-        // 清理会话
-        getCodexOAuthSessions().delete(state);
+        let result;
+        try {
+            // 完成 OAuth 流程
+            result = await auth.completeOAuthFlow(code, state, expectedState, pkce);
+        } finally {
+            getCodexOAuthSessions().delete(state);
+            cleanupCodexOAuthServer(server);
+            if (auth.server === server) {
+                auth.server = null;
+            }
+        }
 
         // 广播认证成功事件（与 gemini 格式一致）
         broadcastEvent('oauth_success', {

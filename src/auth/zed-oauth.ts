@@ -91,6 +91,8 @@ export async function handleZedOAuth(currentConfig: DynamicPayload = CONFIG, opt
         callbackResolve = resolve;
         callbackReject = reject;
     });
+    // UI 只触发 handleZedOAuth 而不一定等待 waitForCallback()，提前兜底防止超时拒登引发 UnhandledRejection
+    callbackPromise.catch(() => {});
 
     // 2. 创建本地临时回调服务
     const server = http.createServer(async (req, res) => {
@@ -166,7 +168,7 @@ export async function handleZedOAuth(currentConfig: DynamicPayload = CONFIG, opt
     });
 
     const targetPort = options.port || ZED_OAUTH_CONFIG.defaultPort;
-    const targetHost = options.host || '0.0.0.0';
+    const targetHost = options.host || '127.0.0.1';
 
     await new Promise<void>((resolve, reject) => {
         server.listen(targetPort, targetHost, () => {
@@ -307,14 +309,17 @@ export async function handleZedOAuthCallback(rawInput: string | Record<string, u
         currentConfig
     });
 
-    cleanupSession(targetSessionId);
-
-    return {
+    const result: ZedCallbackResult = {
         success: true,
         userId,
         email: session.email,
         credPath
     };
+
+    cleanupSession(targetSessionId);
+    session.callbackResolve?.(result);
+
+    return result;
 }
 
 /**

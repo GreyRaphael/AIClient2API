@@ -46,21 +46,50 @@ const (
 	idleTimeout  = 120 * time.Second
 )
 
+const maxRTCacheSize = 64
+
 // 全局 RoundTripper 缓存（按 proxyURL 分组，复用 H2 连接）
 var (
-	rtCacheMu sync.Mutex
-	rtCache   = make(map[string]*utlsRoundTripper)
+	rtCacheMu   sync.Mutex
+	rtCache     = make(map[string]*utlsRoundTripper)
+	rtCacheKeys []string
 )
 
 func getOrCreateRT(proxyURL string) *utlsRoundTripper {
 	rtCacheMu.Lock()
-	defer rtCacheMu.Unlock()
 	if rt, ok := rtCache[proxyURL]; ok {
+		rtCacheMu.Unlock()
 		return rt
+	}
+	var evicted *utlsRoundTripper
+	if len(rtCacheKeys) >= maxRTCacheSize {
+		oldest := rtCacheKeys[0]
+		rtCacheKeys = rtCacheKeys[1:]
+		evicted = rtCache[oldest]
+		delete(rtCache, oldest)
 	}
 	rt := newUTLSRoundTripper(proxyURL)
 	rtCache[proxyURL] = rt
+	rtCacheKeys = append(rtCacheKeys, proxyURL)
+	rtCacheMu.Unlock()
+	if evicted != nil {
+		evicted.CloseIdleConnections()
+	}
 	return rt
+}
+
+func closeAllCachedRTs() {
+	rtCacheMu.Lock()
+	rts := make([]*utlsRoundTripper, 0, len(rtCache))
+	for k, rt := range rtCache {
+		rts = append(rts, rt)
+		delete(rtCache, k)
+	}
+	rtCacheKeys = nil
+	rtCacheMu.Unlock()
+	for _, rt := range rts {
+		rt.CloseIdleConnections()
+	}
 }
 
 // ──────────────── uTLS RoundTripper ────────────────
@@ -103,7 +132,9 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 			log.Printf("[TLS-Sidecar] Cached H2 conn failed for %s: %v, reconnecting", addr, err)
 		}
 		rt.mu.Lock()
-		delete(rt.h2Conns, addr)
+		if rt.h2Conns[addr] == cc {
+			delete(rt.h2Conns, addr)
+		}
 		rt.mu.Unlock()
 	} else {
 		rt.mu.Unlock()
@@ -131,9 +162,7 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, fmt.Errorf("h2 client conn: %w", err)
 		}
 
-		rt.mu.Lock()
-		rt.h2Conns[addr] = cc
-		rt.mu.Unlock()
+		cc = rt.storeOrReuseH2Conn(addr, cc)
 
 		return cc.RoundTrip(req)
 	}
@@ -150,8 +179,7 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 			// 后续连接走正常 uTLS dial
 			return dialUTLS(ctx, network, a, rt.proxyURL)
 		},
-		MaxIdleConnsPerHost: 1,
-		IdleConnTimeout:     90 * time.Second,
+		DisableKeepAlives: true,
 	}
 
 	resp, err := t1.RoundTrip(req)
@@ -160,6 +188,22 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		t1.CloseIdleConnections()
 	}
 	return resp, err
+}
+
+func (rt *utlsRoundTripper) storeOrReuseH2Conn(addr string, cc *http2.ClientConn) *http2.ClientConn {
+	var redundant *http2.ClientConn
+	rt.mu.Lock()
+	if existing, ok := rt.h2Conns[addr]; ok && existing.CanTakeNewRequest() {
+		redundant = cc
+		cc = existing
+	} else {
+		rt.h2Conns[addr] = cc
+	}
+	rt.mu.Unlock()
+	if redundant != nil {
+		redundant.Close()
+	}
+	return cc
 }
 
 func (rt *utlsRoundTripper) CloseIdleConnections() {
@@ -205,6 +249,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(ctx)
+		closeAllCachedRTs()
 	}()
 
 	log.Printf("[TLS-Sidecar] Listening on 127.0.0.1:%d (Chrome uTLS, H2+H1 auto)\n", port)
@@ -386,9 +431,16 @@ func dialViaProxy(ctx context.Context, network, addr string, proxyURL string) (n
 		return dialer.Dial(network, addr)
 
 	case "http", "https":
-		proxyConn, err := net.DialTimeout("tcp", parsed.Host, 15*time.Second)
+		dialer := &net.Dialer{Timeout: 30 * time.Second}
+		proxyConn, err := dialer.DialContext(ctx, "tcp", parsed.Host)
 		if err != nil {
 			return nil, fmt.Errorf("connect to http proxy: %w", err)
+		}
+
+		if deadline, ok := ctx.Deadline(); ok {
+			proxyConn.SetDeadline(deadline)
+		} else {
+			proxyConn.SetDeadline(time.Now().Add(15 * time.Second))
 		}
 
 		connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", addr, addr)
@@ -406,16 +458,34 @@ func dialViaProxy(ctx context.Context, network, addr string, proxyURL string) (n
 		}
 
 		buf := make([]byte, 4096)
-		n, err := proxyConn.Read(buf)
-		if err != nil {
-			proxyConn.Close()
-			return nil, fmt.Errorf("proxy CONNECT read: %w", err)
+		total := 0
+		for total < len(buf) {
+			n, err := proxyConn.Read(buf[total : total+1])
+			if n > 0 {
+				total += n
+				if total >= 4 && buf[total-4] == '\r' && buf[total-3] == '\n' && buf[total-2] == '\r' && buf[total-1] == '\n' {
+					break
+				}
+			}
+			if err != nil {
+				proxyConn.Close()
+				return nil, fmt.Errorf("proxy CONNECT read: %w", err)
+			}
 		}
-		if !strings.Contains(string(buf[:n]), "200") {
+		if total < 4 || buf[total-4] != '\r' || buf[total-3] != '\n' || buf[total-2] != '\r' || buf[total-1] != '\n' {
 			proxyConn.Close()
-			return nil, fmt.Errorf("proxy CONNECT rejected: %s", strings.TrimSpace(string(buf[:n])))
+			return nil, fmt.Errorf("proxy CONNECT response headers too large")
 		}
 
+		respHeader := string(buf[:total])
+		statusLine, _, _ := strings.Cut(respHeader, "\r\n")
+		fields := strings.SplitN(statusLine, " ", 3)
+		if len(fields) < 2 || !strings.HasPrefix(fields[0], "HTTP/1.") || fields[1] != "200" {
+			proxyConn.Close()
+			return nil, fmt.Errorf("proxy CONNECT rejected: %s", strings.TrimSpace(statusLine))
+		}
+
+		proxyConn.SetDeadline(time.Time{})
 		return proxyConn, nil
 
 	default:

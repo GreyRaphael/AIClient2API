@@ -609,6 +609,31 @@ export class ProviderPoolManager {
             // 确保初始化时的默认值补全也能写盘
             this._debouncedSave(providerType);
         }
+
+        // 清理已移除节点残留的适配器缓存及并发队列等待者，避免 Promise 悬挂
+        for (const oldType of Object.keys(oldFullStatus)) {
+            const newPool = this.providerPools[oldType] || [];
+            const survivingUuids = new Set(newPool.map((c: ProviderConfig) => c.uuid).filter(Boolean));
+            for (const oldNode of oldFullStatus[oldType] || []) {
+                const uuid = oldNode.uuid || oldNode.config?.uuid;
+                const stillExists = uuid
+                    ? survivingUuids.has(uuid)
+                    : newPool.some((c: ProviderConfig) => c === oldNode.config);
+                if (!stillExists) {
+                    if (uuid) {
+                        invalidateServiceAdapter(oldType, uuid);
+                    }
+                    const queue = oldNode.state?.queue;
+                    if (queue && queue.length > 0) {
+                        const removedError = new Error(`Provider ${uuid || oldType} removed from pool`);
+                        while (queue.length > 0) {
+                            const next = queue.shift();
+                            next?.(removedError);
+                        }
+                    }
+                }
+            }
+        }
         this._log('info', `Initialized provider statuses: ok (maxErrorCount: ${this.maxErrorCount})`);
     }
 
@@ -664,9 +689,13 @@ export class ProviderPoolManager {
                         }
                     }, timeoutMs);
 
-                    const handler = () => {
+                    const handler = (err?: Error) => {
                         clearTimeout(timeout);
-                        resolve();
+                        if (err) {
+                            reject(err);
+                        } else {
+                            resolve();
+                        }
                     };
                     state.queue.push(handler);
                 });
@@ -1343,22 +1372,15 @@ export class ProviderPoolManager {
                     // Perform actual health check based on provider type
                     const healthResult = await this._checkProviderHealth(providerType, providerConfig);
 
-                    if (healthResult === null) {
-                        this._log('debug', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}) skipped: Check not implemented.`);
-                        this.resetProviderCounters(providerType, providerConfig);
-                        continue;
-                    }
-
                     if (healthResult.success) {
                         if (!providerStatus.config.isHealthy) {
                             // Provider was unhealthy but is now healthy
                             // 恢复健康时不重置使用计数，保持原有值
-                            this.markProviderHealthy(providerType, providerConfig, true, healthResult.modelName);
+                            this.markProviderHealthy(providerType, providerConfig, false, healthResult.modelName);
                             this._log('info', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}): Marked Healthy (actual check)`);
                         } else {
                             // Provider was already healthy and still is
-                            // 只在初始化时重置使用计数
-                            this.markProviderHealthy(providerType, providerConfig, true, healthResult.modelName);
+                            this.markProviderHealthy(providerType, providerConfig, false, healthResult.modelName);
                             this._log('debug', `Health check for ${this._getDisplayName(providerConfig)} (${providerType}): Still Healthy`);
                         }
                     } else {
@@ -1647,6 +1669,21 @@ export class ProviderPoolManager {
 
     _debouncedSave(providerType: string) {
         this.persistence.schedule(providerType);
+    }
+
+    dispose(): void {
+        this.persistence.dispose();
+        this.refreshScheduler.dispose();
+        const disposedError = new Error('Provider pool manager disposed');
+        for (const providerType of Object.keys(this.providerStatus)) {
+            for (const provider of this.providerStatus[providerType]) {
+                const queue = provider.state?.queue;
+                while (queue && queue.length > 0) {
+                    const next = queue.shift();
+                    next?.(disposedError);
+                }
+            }
+        }
     }
 
 }

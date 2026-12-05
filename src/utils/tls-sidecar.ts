@@ -10,7 +10,7 @@
 import { spawn } from 'child_process';
 import { sleep } from './sleep.ts';
 import type { ChildProcess } from 'node:child_process';
-import type { AxiosRequestConfig } from 'axios';
+import axios, { type AxiosRequestConfig } from 'axios';
 import fs from 'fs';
 import path from 'path';
 import logger from './logger.ts';
@@ -35,6 +35,7 @@ class TLSSidecar {
     port: number;
     baseUrl: string | null;
     healthCheckTimer: ReturnType<typeof setInterval> | null;
+    restartTimer: ReturnType<typeof setTimeout> | null;
     restartCount: number;
     isShuttingDown: boolean;
     ready: boolean;
@@ -44,6 +45,7 @@ class TLSSidecar {
         this.port = DEFAULT_PORT;
         this.baseUrl = null;
         this.healthCheckTimer = null;
+        this.restartTimer = null;
         this.restartCount = 0;
         this.isShuttingDown = false;
         this.ready = false;
@@ -61,6 +63,12 @@ class TLSSidecar {
             logger.info('[TLS-Sidecar] Already running');
             return true;
         }
+
+        if (this.restartTimer) {
+            clearTimeout(this.restartTimer);
+            this.restartTimer = null;
+        }
+        this.isShuttingDown = false;
 
         this.port = options.port || parseInt(process.env.TLS_SIDECAR_PORT || '', 10) || DEFAULT_PORT;
         this.baseUrl = `http://127.0.0.1:${this.port}`;
@@ -108,11 +116,21 @@ class TLSSidecar {
                 logger.warn(`[TLS-Sidecar] Process exited (code=${code}, signal=${signal})`);
                 this.process = null;
                 this.ready = false;
+                this._stopHealthCheck();
 
                 if (!this.isShuttingDown && this.restartCount < MAX_RESTART_ATTEMPTS) {
                     this.restartCount++;
                     logger.info(`[TLS-Sidecar] Auto-restart attempt ${this.restartCount}/${MAX_RESTART_ATTEMPTS}`);
-                    setTimeout(() => this.start(options), RESTART_DELAY);
+                    if (this.restartTimer) {
+                        clearTimeout(this.restartTimer);
+                    }
+                    this.restartTimer = setTimeout(() => {
+                        this.restartTimer = null;
+                        if (!this.isShuttingDown) {
+                            void this.start(options);
+                        }
+                    }, RESTART_DELAY);
+                    this.restartTimer.unref?.();
                 }
             });
 
@@ -120,6 +138,7 @@ class TLSSidecar {
                 logger.error(`[TLS-Sidecar] Spawn error: ${err.message}`);
                 this.process = null;
                 this.ready = false;
+                this._stopHealthCheck();
             });
 
             // 等待 sidecar 就绪
@@ -143,6 +162,10 @@ class TLSSidecar {
      */
     async stop() {
         this.isShuttingDown = true;
+        if (this.restartTimer) {
+            clearTimeout(this.restartTimer);
+            this.restartTimer = null;
+        }
         this._stopHealthCheck();
 
         const child = this.process;
@@ -190,7 +213,15 @@ class TLSSidecar {
         }
 
         const config = axiosConfig as AxiosRequestConfig & Record<string, unknown>;
-        const targetUrl = config.url;
+        let targetUrl = config.url;
+        if ((config.params != null || config.baseURL != null) && (typeof targetUrl === 'string' || typeof config.baseURL === 'string')) {
+            targetUrl = axios.getUri({
+                ...config,
+                url: typeof targetUrl === 'string' ? targetUrl : '',
+            });
+        }
+        delete config.params;
+        delete config.baseURL;
 
         // 将请求指向 sidecar
         config.url = this.baseUrl;
@@ -279,6 +310,7 @@ class TLSSidecar {
                 this.ready = true;
             }
         }, HEALTH_CHECK_INTERVAL);
+        this.healthCheckTimer.unref?.();
     }
 
     _stopHealthCheck() {

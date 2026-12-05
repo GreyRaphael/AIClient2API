@@ -159,6 +159,9 @@ describe('HealthCheckScheduler', () => {
         await jest.advanceTimersByTimeAsync(0);
         await jest.advanceTimersByTimeAsync(INTERVAL_A); // 恢复后再触发
         expect(performed).toBe(2);
+        // 清理第二轮挂起的 mock Promise，避免影响后续测试
+        resolveFirst();
+        await jest.advanceTimersByTimeAsync(0);
     });
 
     test('检查抛错不会打断后续调度', async () => {
@@ -182,5 +185,45 @@ describe('HealthCheckScheduler', () => {
         HealthCheckScheduler.reloadTimer(INTERVAL_A);
 
         await expect(jest.advanceTimersByTimeAsync(INTERVAL_A)).resolves.toBeUndefined();
+    });
+
+    test('超大间隔钳位到 Node 32 位定时器上限 (2_147_483_647ms)，避免溢出为 1ms', async () => {
+        const effective = HealthCheckScheduler.reloadTimer(30 * 24 * 60 * 60 * 1000);
+        expect(effective).toBe(2_147_483_647);
+        expect(HealthCheckScheduler.getActiveInterval()).toBe(2_147_483_647);
+
+        const { CONFIG } = await import('../src/core/config-manager.ts');
+        const original = CONFIG.CRON_NEAR_MINUTES;
+        CONFIG.CRON_NEAR_MINUTES = 60 * 24 * 60; // 60 days in minutes
+        try {
+            expect(HealthCheckScheduler.reloadTimer(Number.NaN)).toBe(2_147_483_647);
+        } finally {
+            CONFIG.CRON_NEAR_MINUTES = original;
+        }
+    });
+
+    test('reloadTimer 不重置进行中的 isRunning 状态，防止与在途检查并发重叠', async () => {
+        let resolveFirst = () => {};
+        performed = 0;
+        setProviderPoolManager({
+            performHealthChecks: () => {
+                performed += 1;
+                return new Promise((resolve) => { resolveFirst = resolve; });
+            }
+        });
+
+        // 模拟 startupRun 通过 HealthCheckScheduler.runOnce() 发起首轮检查且尚未结束
+        const pendingStartup = HealthCheckScheduler.runOnce();
+        expect(performed).toBe(1);
+
+        // 在首轮仍进行时 reloadTimer，新的 tick 不应突破并发保护
+        HealthCheckScheduler.reloadTimer(INTERVAL_A);
+        await jest.advanceTimersByTimeAsync(INTERVAL_A);
+        expect(performed).toBe(1);
+
+        resolveFirst();
+        await pendingStartup;
+        await jest.advanceTimersByTimeAsync(INTERVAL_A);
+        expect(performed).toBe(2);
     });
 });

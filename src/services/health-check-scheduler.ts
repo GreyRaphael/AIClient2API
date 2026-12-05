@@ -22,6 +22,8 @@ let timerId: ReturnType<typeof setInterval> | null = null;
 let activeInterval: number | undefined;
 /** 单次检查可能长于一个 tick：用该标记避免上一轮未结束就叠加执行 */
 let isRunning = false;
+/** Node.js setInterval/setTimeout 的 32 位有符号整数上限，超过会溢出退化为 1ms */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * 默认间隔：沿用 CRON_NEAR_MINUTES（分钟）；配置缺失时回退到常量默认值。
@@ -29,7 +31,7 @@ let isRunning = false;
 function resolveDefaultInterval(): number {
     const minutes = Number(CONFIG.CRON_NEAR_MINUTES);
     if (Number.isFinite(minutes) && minutes > 0) {
-        return minutes * 60 * 1000;
+        return Math.min(minutes * 60 * 1000, MAX_TIMER_MS);
     }
     return HEALTH_CHECK.DEFAULT_INTERVAL_MS;
 }
@@ -70,15 +72,12 @@ export const HealthCheckScheduler = {
      */
     reloadTimer(interval: number): number {
         clearTimer();
-        // 重置运行状态，允许新的 timer 立即触发：
-        // 否则 reload 时若上一轮仍在运行，新 timer 的第一次触发会被跳过。
-        isRunning = false;
 
-        // 设计决策：只验证最小值，不设最大值。
-        // 前端有 max=3600000 (1小时) 的 UI 限制，但后端允许更大值以支持特殊需求。
-        const safeInterval = (typeof interval === 'number' && Number.isFinite(interval) && interval >= HEALTH_CHECK.MIN_INTERVAL_MS)
+        // 设计决策：只按最小值回退默认值，上限钳位到 Node 32 位定时器最大值，避免溢出成 1ms 忙轮询。
+        const rawInterval = (typeof interval === 'number' && Number.isFinite(interval) && interval >= HEALTH_CHECK.MIN_INTERVAL_MS)
             ? interval
             : resolveDefaultInterval();
+        const safeInterval = Math.min(rawInterval, MAX_TIMER_MS);
 
         timerId = setInterval(() => {
             void runOnce();
@@ -87,6 +86,9 @@ export const HealthCheckScheduler = {
         logger.info(`[ScheduledHealthCheck] Scheduled every ${safeInterval}ms`);
         return safeInterval;
     },
+
+    /** 执行单次健康检查（与定时调度共用并发保护） */
+    runOnce,
 
     /** 停止定时器；未启动时调用是安全的空操作。 */
     stopTimer(): void {

@@ -65,6 +65,32 @@ const DEFAULT_AGENT_PAIR = { httpAgent: defaultHttpAgent, httpsAgent: defaultHtt
 const keepAliveAgentCache = new Map<string, { httpAgent: Agent; httpsAgent: Agent }>();
 const KEEPALIVE_CACHE_LIMIT = 256;
 
+function getLruCacheEntry<T>(cache: Map<string, T>, key: string): T | undefined {
+    const cached = cache.get(key);
+    if (cached !== undefined) {
+        // 命中时刷新插入序（真正的 LRU）
+        cache.delete(key);
+        cache.set(key, cached);
+    }
+    return cached;
+}
+
+function setLruAgentCacheEntry<T extends { httpAgent: Agent; httpsAgent: Agent }>(
+    cache: Map<string, T>,
+    key: string,
+    value: T
+): void {
+    if (!cache.has(key) && cache.size >= KEEPALIVE_CACHE_LIMIT) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) {
+            const evicted = cache.get(oldestKey);
+            cache.delete(oldestKey);
+            if (evicted) destroyAgentWhenIdle(evicted);
+        }
+    }
+    cache.set(key, value);
+}
+
 /** 单 socket 模式下 maxSockets 的取值 */
 const SINGLE_SOCKET_MAX = 1;
 
@@ -164,11 +190,8 @@ export function getKeepAliveAgents(
         : (baseUrl || 'keepalive-default');
     const key = `${baseKey}|${maxSockets}`;
 
-    let cached = keepAliveAgentCache.get(key);
+    let cached = getLruCacheEntry(keepAliveAgentCache, key);
     if (cached) {
-        // 命中时刷新插入序（真正的 LRU）
-        keepAliveAgentCache.delete(key);
-        keepAliveAgentCache.set(key, cached);
         return cached;
     }
 
@@ -191,15 +214,7 @@ export function getKeepAliveAgents(
         httpAgent: new http.Agent(options),
         httpsAgent: new https.Agent(options)
     };
-    if (keepAliveAgentCache.size >= KEEPALIVE_CACHE_LIMIT) {
-        const oldestKey = keepAliveAgentCache.keys().next().value;
-        if (oldestKey) {
-            const evicted = keepAliveAgentCache.get(oldestKey);
-            keepAliveAgentCache.delete(oldestKey);
-            if (evicted) destroyAgentWhenIdle(evicted);
-        }
-    }
-    keepAliveAgentCache.set(key, cached);
+    setLruAgentCacheEntry(keepAliveAgentCache, key, cached);
     logger.info(`[KeepAlive] Created pooled keep-alive agent for ${baseKey} (maxSockets=${maxSockets})`);
     return cached;
 }
@@ -236,7 +251,7 @@ export function invalidateKeepAliveAgents(key: string): boolean {
  * 因此这里必须检查 `sockets` / `requests` 是否为空。
  */
 function destroyAgentWhenIdle(agentPair: { httpAgent: Agent; httpsAgent: Agent }): void {
-    for (const agent of [agentPair.httpAgent, agentPair.httpsAgent]) {
+    for (const agent of new Set([agentPair.httpAgent, agentPair.httpsAgent])) {
         const anyAgent = agent as unknown as {
             sockets?: Record<string, unknown[]>;
             requests?: Record<string, unknown[]>;
@@ -573,7 +588,7 @@ export function parseProxyUrl(proxyUrl: unknown): ProxyConfig | null {
     }
 
     // 检查缓存
-    const cached = agentCache.get(trimmedUrl);
+    const cached = getLruCacheEntry(agentCache, trimmedUrl);
     if (cached) {
         return cached;
     }
@@ -615,9 +630,9 @@ export function parseProxyUrl(proxyUrl: unknown): ProxyConfig | null {
             return null;
         }
 
-        // 存入缓存
+        // 存入缓存（与 keepAliveAgentCache 共用上限与 LRU 驱逐策略）
         if (result) {
-            agentCache.set(trimmedUrl, result);
+            setLruAgentCacheEntry(agentCache, trimmedUrl, result);
         }
         return result;
     } catch (error) {

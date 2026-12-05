@@ -353,3 +353,92 @@ describe('ProviderPoolManager 身份同步（syncProviderIdentity）', () => {
         expect(manager._debouncedSave).not.toHaveBeenCalled();
     });
 });
+
+describe('ProviderPoolManager P1 health check and lifecycle disposal fixes', () => {
+    let manager;
+
+    afterEach(() => {
+        manager?.dispose();
+        manager = null;
+    });
+
+    test('DEFAULT_HEALTH_CHECK_MODELS includes trae and trae-chat_v3', () => {
+        expect(ProviderPoolManager.DEFAULT_HEALTH_CHECK_MODELS['trae']).toBe('glm-5.2');
+        expect(ProviderPoolManager.DEFAULT_HEALTH_CHECK_MODELS['trae-chat_v3']).toBe('glm-5.2');
+    });
+
+    test('performInitialHealthChecks preserves usageCount (resetUsageCount = false)', async () => {
+        manager = createManager([
+            makeNode('healthy-1', { checkHealth: true, isHealthy: true }),
+            makeNode('recover-2', { checkHealth: true, isHealthy: false })
+        ], {
+            globalConfig: { SCHEDULED_HEALTH_CHECK: { providerTypes: ['openai-custom'] } }
+        });
+        manager._debouncedSave = jest.fn();
+        manager.providerStatus['openai-custom'][0].config.usageCount = 12;
+        manager.providerStatus['openai-custom'][1].config.usageCount = 9;
+        manager._checkProviderHealth = jest.fn(async () => ({
+            success: true,
+            modelName: 'test-model',
+            errorMessage: null
+        }));
+        const markSpy = jest.spyOn(manager, 'markProviderHealthy');
+
+        await manager.performInitialHealthChecks();
+
+        expect(markSpy).toHaveBeenCalledWith('openai-custom', expect.any(Object), false, 'test-model');
+        expect(manager.providerStatus['openai-custom'][0].config.usageCount).toBe(13);
+        expect(manager.providerStatus['openai-custom'][1].config.usageCount).toBe(10);
+        expect(manager.providerStatus['openai-custom'][1].config.isHealthy).toBe(true);
+    });
+
+    test('initializeProviderStatus rejects queued acquireSlot waiters on removed nodes', async () => {
+        manager = createManager([
+            makeNode('slot-node', { concurrencyLimit: 1, queueLimit: 2 })
+        ]);
+        manager._debouncedSave = jest.fn();
+
+        await manager.acquireSlot('openai-custom');
+        const waiterPromise = manager.acquireSlot('openai-custom', null, { queueTimeout: 60000 });
+        await new Promise((r) => setImmediate(r));
+        expect(manager.providerStatus['openai-custom'][0].state.waitingCount).toBe(1);
+
+        const oldQueueState = manager.providerStatus['openai-custom'][0].state;
+        manager.providerPools = { 'openai-custom': [] };
+        manager.initializeProviderStatus();
+
+        await expect(waiterPromise).rejects.toThrow(/removed from pool/);
+        expect(oldQueueState.waitingCount).toBe(0);
+        expect(oldQueueState.queue).toHaveLength(0);
+    });
+
+    test('dispose clears timers and rejects pending acquireSlot waiters', async () => {
+        manager = createManager([
+            makeNode('n1', { concurrencyLimit: 1, queueLimit: 2 }),
+            makeNode('n2'),
+            makeNode('n3'),
+            makeNode('n4'),
+            makeNode('n5')
+        ]);
+        manager._debouncedSave('openai-custom');
+        manager._enqueueRefresh('openai-custom', manager.providerStatus['openai-custom'][0]);
+        expect(manager.persistence.saveTimer).not.toBeNull();
+        expect(Object.keys(manager.refreshBufferTimers)).toHaveLength(1);
+
+        await manager.acquireSlot('openai-custom');
+        // Select n1 or fill n1: acquireSlot until n1 hits queue or enqueue waiter directly on n1's queue
+        const n1Status = manager.providerStatus['openai-custom'][0];
+        n1Status.state.activeCount = 1;
+        manager.selectProvider = jest.fn(async () => n1Status.config);
+        const waiterPromise = manager.acquireSlot('openai-custom', null, { queueTimeout: 60000 });
+        await new Promise((r) => setImmediate(r));
+        expect(n1Status.state.waitingCount).toBe(1);
+
+        manager.dispose();
+
+        expect(manager.persistence.saveTimer).toBeNull();
+        expect(Object.keys(manager.refreshBufferTimers)).toHaveLength(0);
+        await expect(waiterPromise).rejects.toThrow(/disposed/);
+        expect(n1Status.state.waitingCount).toBe(0);
+    });
+});

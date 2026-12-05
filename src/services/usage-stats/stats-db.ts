@@ -99,21 +99,32 @@ function ensureDb(): DatabaseSync {
     }
 
     const database = new DatabaseSync(dbFile());
-    // WAL：读写并发更好，且崩溃后恢复更可控
     try {
-        database.exec('PRAGMA journal_mode = WAL');
-        database.exec('PRAGMA synchronous = NORMAL');
-    } catch (error) {
-        logger.warn(`[Usage Stats] Failed to enable WAL: ${errorMessage(error)}`);
-    }
-    // 忙等 5 秒：避免多进程（master + worker）同时写时报 SQLITE_BUSY
-    database.exec('PRAGMA busy_timeout = 5000');
-    database.exec(SCHEMA);
+        // WAL：读写并发更好，且崩溃后恢复更可控
+        try {
+            database.exec('PRAGMA journal_mode = WAL');
+            database.exec('PRAGMA synchronous = NORMAL');
+        } catch (error) {
+            logger.warn(`[Usage Stats] Failed to enable WAL: ${errorMessage(error)}`);
+        }
+        // 忙等 5 秒：避免多进程（master + worker）同时写时报 SQLITE_BUSY
+        database.exec('PRAGMA busy_timeout = 5000');
+        database.exec(SCHEMA);
 
-    db = database;
-    initialized = true;
-    logger.info('[Usage Stats] SQLite store ready');
-    return database;
+        db = database;
+        initialized = true;
+        logger.info('[Usage Stats] SQLite store ready');
+        return database;
+    } catch (error) {
+        try {
+            database.close();
+        } catch {
+            /* 已关闭或未打开 */
+        }
+        db = null;
+        initialized = false;
+        throw error;
+    }
 }
 
 function errorMessage(error: unknown): string {

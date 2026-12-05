@@ -118,8 +118,8 @@ export async function handleAPIRequests(
  * @returns {Function} - The heartbeat and token refresh function
  */
 export function initializeAPIManagement(services: Record<string, any>) {
-    const providerPoolManager = getProviderPoolManager();
     return async function heartbeatAndRefreshToken() {
+        const providerPoolManager = getProviderPoolManager();
         logger.info(`[Heartbeat] Server is running. Current time: ${new Date().toLocaleString()}`, Object.keys(services));
         // 循环遍历所有已初始化的服务适配器，并尝试刷新令牌
         for (const providerKey in services) {
@@ -132,12 +132,10 @@ export function initializeAPIManagement(services: Record<string, any>) {
                     const poolNode = providerPoolManager.providerStatus?.[providerType]?.find(
                         (p: ProviderStatus) => p.uuid === serviceAdapter.config.uuid
                     );
-                    providerPoolManager._enqueueRefresh(providerType, poolNode || {
-                        config: serviceAdapter.config,
-                        uuid: serviceAdapter.config.uuid,
-                        type: providerType,
-                        state: { activeCount: 0, waitingCount: 0, queue: [] }
-                    });
+                    if (!poolNode) {
+                        continue;
+                    }
+                    providerPoolManager._enqueueRefresh(providerType, poolNode);
                 } else {
                     await serviceAdapter.refreshToken();
                 }
