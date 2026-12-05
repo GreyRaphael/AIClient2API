@@ -261,12 +261,13 @@ export function stopWorker(graceful = true): Promise<void> {
         logger.info('[Master] Stopping worker process, PID:', target.pid);
 
         let settled = false;
+        let timeout: ReturnType<typeof setTimeout> | null = null;
         let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
         const finish = () => {
             if (settled) return;
             settled = true;
-            clearTimeout(timeout);
+            if (timeout) clearTimeout(timeout);
             if (killFallbackTimer) clearTimeout(killFallbackTimer);
             if (workerProcess === target) {
                 workerProcess = null;
@@ -275,7 +276,7 @@ export function stopWorker(graceful = true): Promise<void> {
             resolve();
         };
 
-        const timeout = setTimeout(() => {
+        timeout = setTimeout(() => {
             logger.info('[Master] Force killing worker process...');
             try {
                 target.kill('SIGKILL');

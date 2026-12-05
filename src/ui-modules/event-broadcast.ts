@@ -71,11 +71,11 @@ export async function handleEvents(req: IncomingMessage, res: ServerResponse): P
     globals.eventClients.push(res);
 
     let cleaned = false;
-    let keepAlive: NodeJS.Timeout;
+    let keepAlive: NodeJS.Timeout | null = null;
     const cleanup = (): void => {
         if (cleaned) return;
         cleaned = true;
-        clearInterval(keepAlive);
+        if (keepAlive) clearInterval(keepAlive);
         globals.eventClients = globals.eventClients.filter((r: ServerResponse) => r !== res);
     };
 

@@ -70,7 +70,7 @@ export function buildPayload(form, selections) {
         throw new Error('config.modelProviderRequired');
     }
 
-    const int = (key, fallback) => {
+    const int = (key, fallback = undefined) => {
         const value = Number.parseInt(String(form[key]), 10);
         return Number.isFinite(value) ? value : fallback;
     };

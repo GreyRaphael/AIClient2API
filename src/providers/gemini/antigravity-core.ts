@@ -577,14 +577,14 @@ export class AntigravityApiService {
 
         // 等待 OAuth 回调完成并读取保存的凭据
         return new Promise<DynamicPayload>((resolve, reject) => {
-            let timeoutTimer: ReturnType<typeof setTimeout>;
+            let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
             const checkInterval = setInterval(async () => {
                 try {
                     const data = await fs.readFile(credPath, 'utf8');
                     const credentials = JSON.parse(data);
                     if (credentials.access_token) {
                         clearInterval(checkInterval);
-                        clearTimeout(timeoutTimer);
+                        if (timeoutTimer) clearTimeout(timeoutTimer);
                         logger.info('[Antigravity Auth] New token obtained successfully.');
                         resolve(credentials);
                     }
