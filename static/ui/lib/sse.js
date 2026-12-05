@@ -14,28 +14,32 @@ export async function streamSse(response, onEvent) {
     const decoder = new TextDecoder();
     let buffer = '';
 
-    while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const blocks = buffer.split('\n\n');
-        buffer = blocks.pop() || '';
-        for (const block of blocks) {
-            let eventName = 'message';
-            const dataLines = [];
-            block.split('\n').forEach((line) => {
-                if (line.startsWith('event: ')) eventName = line.slice(7).trim();
-                else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
-            });
-            if (dataLines.length === 0) continue;
-            let payload = null;
-            try {
-                payload = JSON.parse(dataLines.join('\n'));
-            } catch {
-                continue;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const blocks = buffer.split('\n\n');
+            buffer = blocks.pop() || '';
+            for (const block of blocks) {
+                let eventName = 'message';
+                const dataLines = [];
+                block.split('\n').forEach((line) => {
+                    if (line.startsWith('event: ')) eventName = line.slice(7).trim();
+                    else if (line.startsWith('data: ')) dataLines.push(line.slice(6));
+                });
+                if (dataLines.length === 0) continue;
+                let payload = null;
+                try {
+                    payload = JSON.parse(dataLines.join('\n'));
+                } catch {
+                    continue;
+                }
+                onEvent(eventName, payload);
             }
-            onEvent(eventName, payload);
         }
+    } finally {
+        await reader.cancel().catch(() => {});
     }
 }
 

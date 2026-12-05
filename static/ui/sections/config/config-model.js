@@ -21,9 +21,9 @@ export function buildForm(data = {}) {
             TLS_SIDECAR_ENABLED: !!data.TLS_SIDECAR_ENABLED,
             TLS_SIDECAR_PORT: data.TLS_SIDECAR_PORT || 9090,
             TLS_SIDECAR_PROXY_URL: data.TLS_SIDECAR_PROXY_URL || '',
-            REQUEST_MAX_RETRIES: data.REQUEST_MAX_RETRIES || 3,
-            REQUEST_BASE_DELAY: data.REQUEST_BASE_DELAY || 1000,
-            CREDENTIAL_SWITCH_MAX_RETRIES: data.CREDENTIAL_SWITCH_MAX_RETRIES || 5,
+            REQUEST_MAX_RETRIES: data.REQUEST_MAX_RETRIES ?? 3,
+            REQUEST_BASE_DELAY: data.REQUEST_BASE_DELAY ?? 1000,
+            CREDENTIAL_SWITCH_MAX_RETRIES: data.CREDENTIAL_SWITCH_MAX_RETRIES ?? 5,
             MAX_ERROR_COUNT: data.MAX_ERROR_COUNT || 10,
             EMPTY_RESPONSE_MAX_RETRIES: data.EMPTY_RESPONSE_MAX_RETRIES ?? 5,
             EMPTY_RESPONSE_RETRY_DELAY_MS: data.EMPTY_RESPONSE_RETRY_DELAY_MS ?? 500,
@@ -70,7 +70,10 @@ export function buildPayload(form, selections) {
         throw new Error('config.modelProviderRequired');
     }
 
-    const int = (key) => Number.parseInt(String(form[key]), 10);
+    const int = (key, fallback) => {
+        const value = Number.parseInt(String(form[key]), 10);
+        return Number.isFinite(value) ? value : fallback;
+    };
 
     const rawInterval = Number.parseInt(String(form.SCHEDULED_HEALTH_CHECK_INTERVAL), 10);
     const interval = Number.isNaN(rawInterval)
@@ -84,13 +87,13 @@ export function buildPayload(form, selections) {
         MODEL_PROVIDER: selections.modelProviders.join(','),
         PROMPT_LOG_BASE_NAME: form.PROMPT_LOG_BASE_NAME || '',
         PROMPT_LOG_MODE: form.PROMPT_LOG_MODE || '',
-        REQUEST_MAX_RETRIES: int('REQUEST_MAX_RETRIES') || 3,
-        REQUEST_BASE_DELAY: int('REQUEST_BASE_DELAY') || 1000,
-        CREDENTIAL_SWITCH_MAX_RETRIES: int('CREDENTIAL_SWITCH_MAX_RETRIES') || 5,
-        EMPTY_RESPONSE_MAX_RETRIES: int('EMPTY_RESPONSE_MAX_RETRIES') || 5,
-        EMPTY_RESPONSE_RETRY_DELAY_MS: int('EMPTY_RESPONSE_RETRY_DELAY_MS') ?? 500,
+        REQUEST_MAX_RETRIES: int('REQUEST_MAX_RETRIES', 3),
+        REQUEST_BASE_DELAY: int('REQUEST_BASE_DELAY', 1000),
+        CREDENTIAL_SWITCH_MAX_RETRIES: int('CREDENTIAL_SWITCH_MAX_RETRIES', 5),
+        EMPTY_RESPONSE_MAX_RETRIES: int('EMPTY_RESPONSE_MAX_RETRIES', 5),
+        EMPTY_RESPONSE_RETRY_DELAY_MS: int('EMPTY_RESPONSE_RETRY_DELAY_MS', 500),
         RATE_LIMIT_COOLDOWN_ENABLED: !!form.RATE_LIMIT_COOLDOWN_ENABLED,
-        RATE_LIMIT_COOLDOWN_MS: int('RATE_LIMIT_COOLDOWN_MS') || 30000,
+        RATE_LIMIT_COOLDOWN_MS: int('RATE_LIMIT_COOLDOWN_MS', 30000),
         CRON_NEAR_MINUTES: int('CRON_NEAR_MINUTES') || 1,
         CRON_REFRESH_TOKEN: !!form.CRON_REFRESH_TOKEN,
         LOGIN_EXPIRY: int('LOGIN_EXPIRY') || 3600,

@@ -30,100 +30,89 @@ import { refreshNodeCapability, isDynamicProvider } from '../providers/model-cap
  */
 export async function autoLinkProviderConfigs(config: Record<string, any>, options: Record<string, any> = {}) {
     const filePath = config.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
-    // 确保从现有 provider_pools.json 文件加载已有配置，并与内存中的池合并，避免部分初始化的 config 冲掉未包含的提供商
-    let diskPools = {};
-    if (fs.existsSync(filePath)) {
-        try {
-            diskPools = JSON.parse(fs.readFileSync(filePath, 'utf8')) || {};
-        } catch (_) {
-            diskPools = {};
-        }
-    }
-    config.providerPools = {
-        ...diskPools,
-        ...(config.providerPools || {})
-    };
-
     let totalNewProviders = 0;
     const allNewProviders: Record<string, any[]> = {};
     const newlyLinkedNodes: Array<{ providerType: string; provider: Record<string, unknown> }> = [];
 
-    // 如果只关联当前凭证
-    if (options.onlyCurrentCred && options.credPath) {
-        const result = await linkSingleCredential(config, options.credPath, options);
-        if (result) {
-            totalNewProviders = 1;
-            allNewProviders[result.displayName] = [result.provider];
-            newlyLinkedNodes.push({ providerType: result.providerType, provider: result.provider });
-        }
-    } else {
-        // 遍历所有提供商映射
-        for (const mapping of PROVIDER_MAPPINGS) {
-            const configsPath = path.join(process.cwd(), 'configs', mapping.dirName);
-            const { providerType, credPathKey, defaultCheckModel, displayName, needsProjectId } = mapping;
-            if (!credPathKey || !defaultCheckModel) {
-                continue;
-            }
-
-            // 确保提供商类型数组存在
-            if (!config.providerPools[providerType]) {
-                config.providerPools[providerType] = [];
-            }
-
-            // 检查目录是否存在
-            if (!fs.existsSync(configsPath)) {
-                continue;
-            }
-
-            // 获取已关联的配置文件路径集合
-            const linkedPaths = new Set<string>();
-            for (const provider of config.providerPools[providerType]) {
-                if (provider[credPathKey]) {
-                    // 使用公共方法添加路径的所有变体格式
-                    addToUsedPaths(linkedPaths, provider[credPathKey]);
+    try {
+        await withFileLock(filePath, async () => {
+            // 确保从现有 provider_pools.json 文件加载已有配置，并与内存中的池合并，避免部分初始化的 config 冲掉未包含的提供商
+            let diskPools = {};
+            if (fs.existsSync(filePath)) {
+                try {
+                    diskPools = JSON.parse(fs.readFileSync(filePath, 'utf8')) || {};
+                } catch (_) {
+                    diskPools = {};
                 }
             }
+            config.providerPools = {
+                ...diskPools,
+                ...(config.providerPools || {})
+            };
 
-            // 递归扫描目录
-            const newProviders: Record<string, unknown>[] = [];
-            await scanProviderDirectory(configsPath, linkedPaths, newProviders, {
-                credPathKey,
-                defaultCheckModel,
-                needsProjectId
-            });
-
-            // 如果有新的配置文件需要关联
-            if (newProviders.length > 0) {
-                config.providerPools[providerType].push(...newProviders);
-                totalNewProviders += newProviders.length;
-                allNewProviders[displayName] = newProviders;
-                for (const p of newProviders) {
-                    newlyLinkedNodes.push({ providerType, provider: p });
+            // 如果只关联当前凭证
+            if (options.onlyCurrentCred && options.credPath) {
+                const result = await linkSingleCredential(config, options.credPath, options);
+                if (result) {
+                    totalNewProviders = 1;
+                    allNewProviders[result.displayName] = [result.provider];
+                    newlyLinkedNodes.push({ providerType: result.providerType, provider: result.provider });
                 }
-            }
-        }
-    }
+            } else {
+                // 遍历所有提供商映射
+                for (const mapping of PROVIDER_MAPPINGS) {
+                    const configsPath = path.join(process.cwd(), 'configs', mapping.dirName);
+                    const { providerType, credPathKey, defaultCheckModel, displayName, needsProjectId } = mapping;
+                    if (!credPathKey || !defaultCheckModel) {
+                        continue;
+                    }
 
-    // 如果有新的配置文件需要关联，保存更新后的 provider_pools.json
-    if (totalNewProviders > 0) {
-        const filePath = config.PROVIDER_POOLS_FILE_PATH || 'configs/provider_pools.json';
-        try {
-            await withFileLock(filePath, async () => {
-                let currentDiskPools = {};
-                if (fs.existsSync(filePath)) {
-                    try {
-                        currentDiskPools = JSON.parse(fs.readFileSync(filePath, 'utf8')) || {};
-                    } catch (_) {
-                        currentDiskPools = {};
+                    // 确保提供商类型数组存在
+                    if (!config.providerPools[providerType]) {
+                        config.providerPools[providerType] = [];
+                    }
+
+                    // 检查目录是否存在
+                    if (!fs.existsSync(configsPath)) {
+                        continue;
+                    }
+
+                    // 获取已关联的配置文件路径集合
+                    const linkedPaths = new Set<string>();
+                    for (const provider of config.providerPools[providerType]) {
+                        if (provider[credPathKey]) {
+                            // 使用公共方法添加路径的所有变体格式
+                            addToUsedPaths(linkedPaths, provider[credPathKey]);
+                        }
+                    }
+
+                    // 递归扫描目录
+                    const newProviders: Record<string, unknown>[] = [];
+                    await scanProviderDirectory(configsPath, linkedPaths, newProviders, {
+                        credPathKey,
+                        defaultCheckModel,
+                        needsProjectId
+                    });
+
+                    // 如果有新的配置文件需要关联
+                    if (newProviders.length > 0) {
+                        config.providerPools[providerType].push(...newProviders);
+                        totalNewProviders += newProviders.length;
+                        allNewProviders[displayName] = newProviders;
+                        for (const p of newProviders) {
+                            newlyLinkedNodes.push({ providerType, provider: p });
+                        }
                     }
                 }
-                const mergedToSave = {
-                    ...currentDiskPools,
-                    ...config.providerPools
-                };
-                config.providerPools = mergedToSave;
-                await atomicWriteFile(filePath, JSON.stringify(mergedToSave, null, 2), 'utf8');
-            });
+            }
+
+            // 如果有新的配置文件需要关联，保存更新后的 provider_pools.json
+            if (totalNewProviders > 0) {
+                await atomicWriteFile(filePath, JSON.stringify(config.providerPools, null, 2), 'utf8');
+            }
+        });
+
+        if (totalNewProviders > 0) {
             logger.info(`[Auto-Link] Added ${totalNewProviders} new config(s) to provider pools:`);
             for (const [displayName, providers] of Object.entries(allNewProviders)) {
                 logger.info(`  ${displayName}: ${providers.length} config(s)`);
@@ -137,11 +126,11 @@ export async function autoLinkProviderConfigs(config: Record<string, any>, optio
                     }
                 });
             }
-        } catch (error) {
-            logger.error(`[Auto-Link] Failed to save provider_pools.json: ${getErrorMessage(error)}`);
+        } else {
+            logger.info('[Auto-Link] No new configs to link');
         }
-    } else {
-        logger.info('[Auto-Link] No new configs to link');
+    } catch (error) {
+        logger.error(`[Auto-Link] Failed to save provider_pools.json: ${getErrorMessage(error)}`);
     }
 
     // Update provider pool manager if available
@@ -219,7 +208,7 @@ async function linkSingleCredential(
         for (const mapping of PROVIDER_MAPPINGS) {
             const configsPath = path.join(process.cwd(), 'configs', mapping.dirName);
             // 检查文件是否在该提供商的配置目录下
-            if (absolutePath.startsWith(configsPath)) {
+            if (absolutePath.startsWith(configsPath + path.sep)) {
                 matchedMapping = mapping;
                 break;
             }

@@ -567,22 +567,10 @@ export class OpenAIApiService {
     }
 
     async generateContent(_model: string, requestBody: DynamicPayload): Promise<DynamicPayload> {
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
-
         return this.callApi('/chat/completions', requestBody);
     }
 
     async *generateContentStream(_model: string, requestBody: DynamicPayload): AsyncGenerator<DynamicPayload> {
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
-
         yield* this.streamApi('/chat/completions', requestBody);
     }
 

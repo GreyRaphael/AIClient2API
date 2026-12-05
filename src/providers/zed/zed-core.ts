@@ -285,10 +285,7 @@ export class ZedApiService {
                 : 0;
 
             if (poolManager && this.uuid) {
-                const node = (poolManager as DynamicPayload)._findProvider?.(providerType, this.uuid);
-                if (node && (!node.config.isHealthy || node.config.lastErrorMessage)) {
-                    poolManager.markProviderHealthy(providerType, { uuid: this.uuid });
-                }
+                poolManager.syncProviderIdentity?.(providerType, this.uuid);
             }
             return this.isInitialized;
         } catch (error) {
@@ -512,7 +509,11 @@ export class ZedApiService {
                 }
             }
             logger.error(`[Zed] Streaming request failed (${error.response?.status || 'network'}): ${errMsg}`);
-            throw new Error(`Zed API error (${error.response?.status || 500}): ${errMsg}`);
+            const wrappedError: Error & { status?: number; response?: unknown } = new Error(`Zed API error (${error.response?.status || 500}): ${errMsg}`);
+            const status = error.response?.status ?? (isRecord(err) && typeof err.status === 'number' ? err.status : undefined);
+            if (status !== undefined) wrappedError.status = status;
+            if (error.response !== undefined) wrappedError.response = error.response;
+            throw wrappedError;
         }
         const stream = response.data as AsyncIterable<Buffer | string>;
 

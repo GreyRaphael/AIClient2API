@@ -1,7 +1,28 @@
 import { describe, test } from 'node:test';
-import { expect, jest } from './support/harness.mjs';
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { expect } from './support/harness.mjs';
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
+
+registerHooks({
+    resolve(specifier, context, nextResolve) {
+        try {
+            return nextResolve(specifier, context);
+        } catch (error) {
+            if (specifier === 'subset-font') {
+                return {
+                    shortCircuit: true,
+                    url: 'data:text/javascript,export default async (buf, text) => Buffer.concat([Buffer.from(buf), Buffer.from(":" + text)]);'
+                };
+            }
+            throw error;
+        }
+    }
+});
+
+const { buildSubset } = await import('../scripts/subset-fontawesome.mjs');
 
 const ROOT = process.cwd();
 const STATIC = path.join(ROOT, 'static');
@@ -71,6 +92,101 @@ describe('Font Awesome 子集', () => {
         for (const url of urls) {
             const file = path.join(path.dirname(SUBSET_CSS), url);
             expect(readFileSync(file).length).toBeGreaterThan(0);
+        }
+    });
+
+    test('--check 模式在干净仓库退出 0 且不修改磁盘文件', async () => {
+        const vendorDir = path.dirname(SUBSET_CSS);
+        const before = {
+            css: readFileSync(SUBSET_CSS),
+            solid: readFileSync(path.join(vendorDir, 'fa-solid-subset.woff2')),
+            brands: readFileSync(path.join(vendorDir, 'fa-brands-subset.woff2'))
+        };
+
+        execFileSync(process.execPath, ['scripts/subset-fontawesome.mjs', '--check'], {
+            cwd: ROOT,
+            encoding: 'utf8'
+        });
+
+        const result = await buildSubset({ check: true });
+        expect(result.drift).toEqual([]);
+        expect(readFileSync(SUBSET_CSS).equals(before.css)).toBe(true);
+        expect(readFileSync(path.join(vendorDir, 'fa-solid-subset.woff2')).equals(before.solid)).toBe(true);
+        expect(readFileSync(path.join(vendorDir, 'fa-brands-subset.woff2')).equals(before.brands)).toBe(true);
+    });
+
+    test('--check 模式发现缺失图标或资源漂移时退出 1 且不改写文件', async () => {
+        const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'fa-check-mismatch-'));
+        try {
+            mkdirSync(path.join(tmpRoot, 'scripts'), { recursive: true });
+            mkdirSync(path.join(tmpRoot, 'static', 'vendor', 'fontawesome@6.7.2'), { recursive: true });
+            cpSync(path.join(ROOT, 'scripts', 'subset-fontawesome.mjs'), path.join(tmpRoot, 'scripts', 'subset-fontawesome.mjs'));
+            cpSync(path.join(ROOT, 'package.json'), path.join(tmpRoot, 'package.json'));
+            cpSync(path.dirname(SUBSET_CSS), path.join(tmpRoot, 'static', 'vendor', 'fontawesome@6.7.2'), { recursive: true });
+
+            const htmlPath = path.join(tmpRoot, 'static', 'index.html');
+            writeFileSync(htmlPath, '<i class="fas fa-missing-p2-check-icon"></i>\n');
+            const tmpCssPath = path.join(tmpRoot, 'static', 'vendor', 'fontawesome@6.7.2', 'fa-subset.css');
+            const beforeCss = readFileSync(tmpCssPath);
+
+            const offlineCheck = await buildSubset({
+                check: true,
+                staticDir: path.join(tmpRoot, 'static')
+            });
+            expect(offlineCheck.drift.length).toBeGreaterThan(0);
+            expect(readFileSync(tmpCssPath).equals(beforeCss)).toBe(true);
+
+            let exitCode = 0;
+            let stderr = '';
+            try {
+                execFileSync(process.execPath, [path.join(tmpRoot, 'scripts', 'subset-fontawesome.mjs'), '--check'], {
+                    cwd: tmpRoot,
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'pipe']
+                });
+            } catch (err) {
+                exitCode = err.status;
+                stderr = err.stderr || '';
+            }
+            expect(exitCode).toBe(1);
+            expect(stderr).toContain('missing-p2-check-icon');
+            expect(readFileSync(tmpCssPath).equals(beforeCss)).toBe(true);
+        } finally {
+            rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
+
+    test('--check 模式在有 FA 源码时于内存中比对 CSS 与 woff2 并在漂移时报错不落盘', async () => {
+        const tmpRoot = mkdtempSync(path.join(os.tmpdir(), 'fa-check-full-'));
+        try {
+            const faDir = path.join(tmpRoot, 'fa');
+            const staticDir = path.join(tmpRoot, 'static');
+            mkdirSync(path.join(faDir, 'css'), { recursive: true });
+            mkdirSync(path.join(faDir, 'webfonts'), { recursive: true });
+            mkdirSync(staticDir, { recursive: true });
+            writeFileSync(path.join(faDir, 'package.json'), JSON.stringify({ version: '6.7.2' }));
+            writeFileSync(
+                path.join(faDir, 'css', 'all.min.css'),
+                '@font-face{font-family:"Font Awesome 6 Free";font-weight:900}@font-face{font-family:"Font Awesome 6 Brands";font-weight:400}.fa-check{--fa:"\\f00c"}'
+            );
+            writeFileSync(path.join(faDir, 'webfonts', 'fa-solid-900.woff2'), 'SOLID');
+            writeFileSync(path.join(faDir, 'webfonts', 'fa-brands-400.woff2'), 'BRANDS');
+            writeFileSync(path.join(staticDir, 'index.html'), '<i class="fas fa-check"></i>');
+
+            const built = await buildSubset({ check: false, faDir, staticDir });
+            expect(built.icons).toBe(1);
+
+            const clean = await buildSubset({ check: true, faDir, staticDir });
+            expect(clean.drift).toEqual([]);
+
+            const woff2Path = path.join(built.outDir, 'fa-solid-subset.woff2');
+            writeFileSync(woff2Path, 'TAMPERED');
+            const dirty = await buildSubset({ check: true, faDir, staticDir });
+            expect(dirty.drift.length).toBe(1);
+            expect(dirty.drift[0]).toContain('fa-solid-subset.woff2');
+            expect(readFileSync(woff2Path, 'utf8')).toBe('TAMPERED');
+        } finally {
+            rmSync(tmpRoot, { recursive: true, force: true });
         }
     });
 });

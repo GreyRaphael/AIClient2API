@@ -217,6 +217,14 @@ export class ClaudeApiService {
             const drain = createStreamDrainScheduler(reader);
             let seenDone = false;
             let eventData = '';
+            const parseSseData = (data: string): { value: unknown } | null => {
+                try {
+                    return { value: JSON.parse(data) };
+                } catch (e) {
+                    logger.warn("[ClaudeApiService] Failed to parse stream chunk JSON:", getErrorResponseDetails(e).message, "Data:", data);
+                    return null;
+                }
+            };
 
             try {
                 for await (const line of iterSseLines(reader)) {
@@ -227,21 +235,32 @@ export class ClaudeApiService {
                         if (seenDone) {
                             continue;
                         }
-                        try {
-                            const parsedChunk: unknown = JSON.parse(data);
+                        const parsed = parseSseData(data);
+                        if (parsed) {
                             hasYielded = true;
-                            yield parsedChunk;
-                            if (isRecord(parsedChunk) && parsedChunk.type === 'message_stop') {
+                            yield parsed.value;
+                            if (isRecord(parsed.value) && parsed.value.type === 'message_stop') {
                                 seenDone = true;
                                 drain.schedule();
                             }
-                        } catch (e) {
-                            logger.warn("[ClaudeApiService] Failed to parse stream chunk JSON:", getErrorResponseDetails(e).message, "Data:", data);
                         }
                         continue;
                     }
                     if (line.startsWith('data:')) {
-                        eventData = line.substring(5).trim();
+                        const chunkData = line.substring(5).trim();
+                        eventData = eventData ? `${eventData}\n${chunkData}` : chunkData;
+                    }
+                }
+                if (eventData && !seenDone) {
+                    const parsed = parseSseData(eventData);
+                    eventData = '';
+                    if (parsed) {
+                        hasYielded = true;
+                        yield parsed.value;
+                        if (isRecord(parsed.value) && parsed.value.type === 'message_stop') {
+                            seenDone = true;
+                            drain.schedule();
+                        }
                     }
                 }
             } finally {
@@ -294,12 +313,6 @@ export class ClaudeApiService {
      * @returns {Promise<object>} Claude API response (Claude compatible format).
      */
     async generateContent<T = unknown>(_model: string, requestBody: Record<string, unknown>): Promise<T> {
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
-
         const response = await this.callApi<T>('/messages', requestBody);
         return response;
     }

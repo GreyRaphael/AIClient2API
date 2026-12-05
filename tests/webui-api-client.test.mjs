@@ -150,4 +150,28 @@ describe('ApiClient 请求出口', () => {
         expect(r2).toEqual({ value: 1 });
         expect(calls.length).toBe(1);
     });
+
+    test('带 options.signal 或 options.headers 的并发 GET 不共享去重请求', async () => {
+        const calls = mockFetch(() => jsonResponse({ ok: true }));
+        const ac1 = new AbortController();
+        const ac2 = new AbortController();
+
+        await Promise.all([
+            api.get('/isolated', {}, { signal: ac1.signal }),
+            api.get('/isolated', {}, { signal: ac2.signal }),
+            api.get('/isolated')
+        ]);
+        expect(calls.length).toBe(3);
+        expect(calls[0].init.signal).toBe(ac1.signal);
+        expect(calls[1].init.signal).toBe(ac2.signal);
+        expect(calls[2].init.signal).toBeUndefined();
+
+        await Promise.all([
+            api.get('/isolated-headers', {}, { headers: { 'X-Req': '1' } }),
+            api.get('/isolated-headers', {}, { headers: { 'X-Req': '2' } })
+        ]);
+        expect(calls.length).toBe(5);
+        expect(calls[3].init.headers['X-Req']).toBe('1');
+        expect(calls[4].init.headers['X-Req']).toBe('2');
+    });
 });

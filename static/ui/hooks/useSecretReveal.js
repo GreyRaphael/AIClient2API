@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from '../html.js';
+import { useCallback, useEffect, useRef, useState } from '../html.js';
 
 /**
  * 服务端打码后的占位符特征（`******` 或 `sk-a****z`）。
@@ -46,13 +46,24 @@ export function useSecretReveal({ value, reveal }) {
      * @type {[{value: any, text: string}|null, (next: {value: any, text: string}|null) => void]}
      */
     const [cache, setCache] = useState(/** @type {{value: any, text: string}|null} */ (null));
+    const aliveRef = useRef(true);
+    const valueRef = useRef(value);
+    valueRef.current = value;
+
+    useEffect(() => {
+        aliveRef.current = true;
+        return () => {
+            aliveRef.current = false;
+        };
+    }, []);
 
     /** 只有缓存仍对应当前 value 时才取用，否则视作未回读 */
     const revealed = cache && Object.is(cache.value, value) ? cache.text : null;
 
-    // value 变化后不应再保留旧明文（渲染期已失效，这里顺带清掉缓存里的明文）
+    // value 变化后不应再保留旧明文（渲染期已失效，这里顺带清掉缓存里的明文并收起显示态）
     useEffect(() => {
         setCache(null);
+        setVisible(false);
     }, [value]);
 
     /**
@@ -70,12 +81,15 @@ export function useSecretReveal({ value, reveal }) {
             setVisible(false);
             return;
         }
+        const snapshotValue = value;
         if (revealed === null && reveal && looksMasked(value)) {
             try {
                 const text = await reveal();
+                if (!aliveRef.current || !Object.is(valueRef.current, snapshotValue)) return;
                 // 缓存同时记下回读时的 value：回读期间 value 若已变化，缓存自动失效
-                if (typeof text === 'string') setCache({ value, text });
+                if (typeof text === 'string') setCache({ value: snapshotValue, text });
             } catch {
+                if (!aliveRef.current || !Object.is(valueRef.current, snapshotValue)) return;
                 // 回读失败时仍展开，显示当前的脱敏值，不阻断交互
             }
         }

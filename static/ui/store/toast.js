@@ -32,17 +32,26 @@ export function pushToast({ title, message, type = 'info', duration = 3000 }) {
     return id;
 }
 
-export const toast = {
-    success: (title, message, duration) => pushToast({ title, message, type: 'success', duration }),
+/**
+ * 三参数形式 (title, message)；单参数形式 (message) 供插件独立页或简短提示使用
+ * ——它们原本就是不带标题的调用（如 toast.error('加载失败') / toast.success('已保存')）。
+ * @param {'info'|'success'|'error'|'warning'} type
+ */
+const createNotifier = (type) =>
     /**
-     * 报错。三参数形式 (title, message)；单参数形式 (message) 供插件独立页使用
-     * ——它们原本就是不带标题的调用（toast.error('加载失败')）。
+     * @param {string} title
+     * @param {string} [message]
+     * @param {number} [duration]
      */
-    error: (title, message, duration) => (message === undefined
-        ? pushToast({ message: String(title), type: 'error', duration })
-        : pushToast({ title, message, type: 'error', duration })),
-    info: (title, message, duration) => pushToast({ title, message, type: 'info', duration }),
-    warning: (title, message, duration) => pushToast({ title, message, type: 'warning', duration })
+    (title, message, duration) => (message === undefined
+        ? pushToast({ message: String(title), type, duration })
+        : pushToast({ title, message, type, duration }));
+
+export const toast = {
+    success: createNotifier('success'),
+    error: createNotifier('error'),
+    info: createNotifier('info'),
+    warning: createNotifier('warning')
 };
 
 /**

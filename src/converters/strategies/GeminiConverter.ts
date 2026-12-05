@@ -603,7 +603,7 @@ export class GeminiConverter extends BaseConverter {
                     // Gemini thoughtSignature 不能直接复用为 Anthropic signature，
                     // 跨协议统一铸造 vsig1；关闭 vault 时不发签名。
                     const rawSignature = part.thoughtSignature || part.thought_signature;
-                    if (rawSignature && part.thought === true && isSignatureVaultEnabled()) {
+                    if (rawSignature && part.thought === true && !part.text && isSignatureVaultEnabled()) {
                         ensureMessageStart();
                         const { events: openEvents, index } = emitter.openBlock('thinking', { type: 'thinking', thinking: '' });
                         events.push(...openEvents);

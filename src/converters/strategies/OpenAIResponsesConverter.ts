@@ -1592,11 +1592,24 @@ export class OpenAIResponsesConverter extends BaseConverter {
 
         if (responsesChunk.type === 'response.function_call_arguments.delta') {
             const outputKey = String(responsesChunk.output_index ?? 0);
-            const index = state.blockIndexByKey.get(outputKey) ?? (responsesChunk.output_index ?? responsesChunk.content_index ?? 0);
-            return state.emitter.deltaAt(index, {
+            const events: DynamicPayload[] = [];
+            if (!state.blockIndexByKey.has(outputKey)) {
+                state.stopReason = 'tool_use';
+                const opened = state.emitter.openBlock('tool_use', {
+                    type: 'tool_use',
+                    id: responsesChunk.call_id || responsesChunk.item_id || `call_${outputKey}`,
+                    name: responsesChunk.name || 'tool',
+                    input: {}
+                });
+                state.blockIndexByKey.set(outputKey, opened.index);
+                events.push(...opened.events);
+            }
+            const index = state.blockIndexByKey.get(outputKey)!;
+            events.push(state.emitter.deltaAt(index, {
                 type: 'input_json_delta',
                 partial_json: responsesChunk.delta
-            });
+            }));
+            return events.length === 1 ? events[0] : events;
         }
 
         if (responsesChunk.type === 'response.function_call_arguments.done') {

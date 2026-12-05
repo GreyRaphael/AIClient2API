@@ -182,7 +182,7 @@ function ModelSelection({ selection, editing, onChange, onRefresh, refreshing })
         </div>`;
 }
 
-async function uploadOAuthFile(providerType, fieldKey, onDone) {
+function uploadOAuthFile(providerType, fieldKey, onDone, onUploading) {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.json,.txt,.key,.pem,.p12,.pfx';
@@ -194,6 +194,7 @@ async function uploadOAuthFile(providerType, fieldKey, onDone) {
             toastError(t('common.fileSize'));
             return;
         }
+        onUploading?.(true);
         try {
             const formData = new FormData();
             formData.append('file', file);
@@ -204,6 +205,8 @@ async function uploadOAuthFile(providerType, fieldKey, onDone) {
             toast.success(t('common.success'), t('common.uploadSuccess'));
         } catch (error) {
             toastError(`${t('common.uploadFailed')}: ${error.message}`);
+        } finally {
+            onUploading?.(false);
         }
     };
     input.click();
@@ -583,11 +586,12 @@ export function ProviderManagerModal({ providerType, onClose, onChanged, onAuth 
                 }}
                 uploading=${uploading === `${node.uuid}:${key}`}
                 onUpload=${() => {
-                    setUploading(`${node.uuid}:${key}`);
-                    void uploadOAuthFile(providerType, key, (filePath) => {
-                        setEditValues((current) => ({ ...current, [key]: filePath }));
-                        setUploading('');
-                    }).finally(() => setUploading(''));
+                    uploadOAuthFile(
+                        providerType,
+                        key,
+                        (filePath) => setEditValues((current) => ({ ...current, [key]: filePath })),
+                        (active) => setUploading(active ? `${node.uuid}:${key}` : '')
+                    );
                 }} />`;
 
         return html`

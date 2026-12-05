@@ -713,6 +713,7 @@ export class OpenAIConverter extends BaseConverter {
             // 如果之前有处于打开状态的 reasoning block，先关闭它
             if (state.reasoningIndex !== null) {
                 events.push(...emitter.closeBlockAt(state.reasoningIndex));
+                state.reasoningIndex = null;
             }
 
             if (state.textIndex === null) {
@@ -728,9 +729,11 @@ export class OpenAIConverter extends BaseConverter {
             // 工具调用前关闭任何仍处于打开状态的 reasoning 或 text block
             if (state.reasoningIndex !== null) {
                 events.push(...emitter.closeBlockAt(state.reasoningIndex));
+                state.reasoningIndex = null;
             }
             if (state.textIndex !== null) {
                 events.push(...emitter.closeBlockAt(state.textIndex));
+                state.textIndex = null;
             }
 
             for (const toolCall of delta.tool_calls) {
@@ -784,7 +787,7 @@ export class OpenAIConverter extends BaseConverter {
                         toolInfo.sentArgs = (toolInfo.sentArgs || '') + newArgs;
                     }
 
-                    if (deltaJson.length > 0) {
+                    if (deltaJson.length > 0 && emitter.openBlocks.has(toolInfo.index)) {
                         events.push(emitter.deltaAt(toolInfo.index, { type: 'input_json_delta', partial_json: deltaJson }));
                     }
                 }
@@ -1121,8 +1124,8 @@ export class OpenAIConverter extends BaseConverter {
                     for (const fid of functionCallIds) {
                         if (emittedToolResultIds.has(fid)) continue; // [FIX] 去重
                         const name = tcID2Name[fid];
-                        if (name) {
-                            let resp = toolResponses[fid] || '{}';
+                        if (name && Object.hasOwn(toolResponses, fid)) {
+                            let resp = toolResponses[fid] ?? '';
                             if (typeof resp !== 'string') {
                                 resp = JSON.stringify(resp);
                             }

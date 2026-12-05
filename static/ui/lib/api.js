@@ -133,13 +133,16 @@ export class ApiClient {
             Object.entries(params).map(([key, value]) => [key, String(value)])
         ).toString();
         const url = queryString ? `${endpoint}?${queryString}` : endpoint;
+        if (options.signal || options.headers) {
+            return this.request(url, { method: 'GET', signal: options.signal, headers: options.headers });
+        }
         const requestKey = `GET ${url}`;
 
         if (this.inflightGetRequests.has(requestKey)) {
             return this.inflightGetRequests.get(requestKey);
         }
 
-        const requestPromise = this.request(url, { method: 'GET', signal: options.signal, headers: options.headers })
+        const requestPromise = this.request(url, { method: 'GET' })
             .finally(() => {
                 this.inflightGetRequests.delete(requestKey);
             });

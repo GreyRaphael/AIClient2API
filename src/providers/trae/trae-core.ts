@@ -430,10 +430,7 @@ export class TraeApiService {
             }
 
             if (poolManager && this.uuid) {
-                const node = (poolManager as DynamicPayload)._findProvider?.(providerType, this.uuid);
-                if (node && (!node.config.isHealthy || node.config.lastErrorMessage)) {
-                    poolManager.markProviderHealthy(providerType, { uuid: this.uuid });
-                }
+                poolManager.syncProviderIdentity?.(providerType, this.uuid);
             }
 
             logger.info(`[Trae] Loaded credentials for user: ${this.nickname} (auth: ${this.authHost}, agent: ${this.agentHost}, enterprise: ${this.enterpriseId || 'none'})`);
@@ -458,7 +455,7 @@ export class TraeApiService {
                 : path.join(process.cwd(), this.credsFilePath);
 
             const data = {
-                provider: 'trae',
+                provider: this.getTargetProvider(),
                 user_id: this.userId || '',
                 enterprise_id: this.enterpriseId || '',
                 nickname: this.nickname || 'user',
@@ -871,7 +868,11 @@ export class TraeApiService {
                 }
             }
             logger.error(`[Trae] Request to ${url} failed (${err.response?.status || 'network'}): ${errMsg}`);
-            throw new Error(`Trae request failed: ${errMsg}`);
+            const wrappedError: Error & { status?: number; response?: unknown } = new Error(`Trae request failed: ${errMsg}`);
+            const status = err.response?.status ?? err.status;
+            if (status !== undefined) wrappedError.status = status;
+            if (err.response !== undefined) wrappedError.response = err.response;
+            throw wrappedError;
         }
 
         const chatId = randomUUID();

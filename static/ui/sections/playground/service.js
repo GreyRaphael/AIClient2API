@@ -38,9 +38,12 @@ function setMessages(next) {
     pgMessages.value = next;
 }
 
+const MAX_PG_MESSAGES = 100;
+
 /** @param {any} message */
 function appendMessage(message) {
-    pgMessages.value = [...pgMessages.value, message];
+    const next = [...pgMessages.value, message];
+    pgMessages.value = next.length > MAX_PG_MESSAGES ? next.slice(-MAX_PG_MESSAGES) : next;
 }
 
 /** @param {number} id @param {any} patch */
@@ -126,6 +129,7 @@ export function stopConversation() {
 
 export function clearConversation() {
     stopConversation();
+    currentAbortController = null;
     setMessages([]);
     pgPendingFiles.value = [];
     pgStreaming.value = false;
@@ -168,7 +172,8 @@ export async function sendChat(text, files) {
     });
 
     pgStreaming.value = true;
-    currentAbortController = new AbortController();
+    const controller = new AbortController();
+    currentAbortController = controller;
 
     const params = {
         system: config.system,
@@ -185,8 +190,10 @@ export async function sendChat(text, files) {
             await unaryResponse(assistantId, apiKey, config, params);
         }
     } finally {
-        currentAbortController = null;
-        pgStreaming.value = false;
+        if (currentAbortController === controller) {
+            currentAbortController = null;
+            pgStreaming.value = false;
+        }
     }
 }
 
@@ -349,21 +356,27 @@ async function streamResponse(assistantId, apiKey, config, params) {
         const decoder = new TextDecoder();
         let sseBuffer = '';
 
-        outer: while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
+        try {
+            outer: while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
 
-            sseBuffer += decoder.decode(value, { stream: true });
-            const lines = sseBuffer.split('\n');
-            sseBuffer = lines.pop();
+                sseBuffer += decoder.decode(value, { stream: true });
+                const lines = sseBuffer.split('\n');
+                sseBuffer = lines.pop();
 
-            for (const line of lines) {
-                if (!line.startsWith('data: ')) continue;
-                const data = line.slice(6).trim();
-                if (data === '[DONE]') break outer;
+                for (const line of lines) {
+                    if (!line.startsWith('data: ')) continue;
+                    const data = line.slice(6).trim();
+                    if (data === '[DONE]') break outer;
 
-                try {
-                    const json = JSON.parse(data);
+                    let json;
+                    try {
+                        json = JSON.parse(data);
+                    } catch {
+                        continue;
+                    }
+
                     const streamError = protocol.streamError(json);
                     if (streamError) throw new Error(streamError || t('playground.reqFailed'));
 
@@ -382,10 +395,10 @@ async function streamResponse(assistantId, apiKey, config, params) {
                         }
                         break outer;
                     }
-                } catch (parseError) {
-                    if (parseError.message && !parseError.message.startsWith('Unexpected')) throw parseError;
                 }
             }
+        } finally {
+            await reader.cancel().catch(() => {});
         }
     } catch (error) {
         if (error.name === 'AbortError') {
@@ -399,7 +412,7 @@ async function streamResponse(assistantId, apiKey, config, params) {
             clearInterval(previewTimer);
             previewTimer = null;
         }
-        if (!errorMessage) {
+        if (!errorMessage && !controller.signal.aborted) {
             const deadline = Date.now() + 800;
             while ((revealedContent < accumulated.length || revealedReasoning < accumulatedReasoning.length)
                 && Date.now() < deadline) {

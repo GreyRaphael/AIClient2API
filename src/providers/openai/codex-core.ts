@@ -764,12 +764,6 @@ export class CodexApiService {
             throw new Error(`[Codex] 模型不存在: ${selectedModel}`);
         }
 
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
-
         // 检查 token 是否即将过期，如果是则触发后台异步刷新
         if (this.isExpiryDateNear()) {
             this.triggerBackgroundRefresh();

@@ -999,25 +999,26 @@ export class CodexConverter extends BaseConverter {
         if (response.output && Array.isArray(response.output)) {
             for (const item of response.output) {
                 if (item.type === 'reasoning') {
-                    reasoningText = '';
+                    let itemReasoning = '';
                     if (Array.isArray(item.summary)) {
-                        reasoningText = item.summary
+                        itemReasoning = item.summary
                             .map((s: DynamicPayload | string) => typeof s === 'string' ? s : (s?.text || s?.summary_text || ''))
                             .filter(Boolean)
                             .join('\n');
                     }
-                    if (!reasoningText && Array.isArray(item.content)) {
-                        reasoningText = item.content
+                    if (!itemReasoning && Array.isArray(item.content)) {
+                        itemReasoning = item.content
                             .map((c: DynamicPayload | string) => typeof c === 'string' ? c : (c?.text || ''))
                             .filter(Boolean)
                             .join('\n');
                     }
-                    if (reasoningText) {
+                    if (itemReasoning) {
+                        reasoningText = reasoningText ? `${reasoningText}\n${itemReasoning}` : itemReasoning;
                         output.push({
                             id: item.id || `rs_${uuidv4().replace(/-/g, '')}`,
                             type: "reasoning",
                             status: "completed",
-                            summary: [{ type: "summary_text", text: reasoningText }]
+                            summary: [{ type: "summary_text", text: itemReasoning }]
                         });
                     }
                 } else if (item.type === 'message') {
@@ -1528,14 +1529,14 @@ export class CodexConverter extends BaseConverter {
             template.choices[0].finish_reason = finishReason;
             template.choices[0].native_finish_reason = finishReason;
             template.usage = {
-                prompt_tokens: chunk.response.usage?.input_tokens || 0,
-                completion_tokens: chunk.response.usage?.output_tokens || 0,
-                total_tokens: chunk.response.usage?.total_tokens || 0,
+                prompt_tokens: chunk.response?.usage?.input_tokens || 0,
+                completion_tokens: chunk.response?.usage?.output_tokens || 0,
+                total_tokens: chunk.response?.usage?.total_tokens || 0,
                 prompt_tokens_details: {
-                    cached_tokens: this.getCachedInputTokens(chunk.response.usage)
+                    cached_tokens: this.getCachedInputTokens(chunk.response?.usage)
                 }
             };
-            if (chunk.response.usage?.output_tokens_details?.reasoning_tokens) {
+            if (chunk.response?.usage?.output_tokens_details?.reasoning_tokens) {
                 template.usage.completion_tokens_details = {
                     reasoning_tokens: chunk.response.usage.output_tokens_details.reasoning_tokens
                 };
@@ -1543,6 +1544,7 @@ export class CodexConverter extends BaseConverter {
             // 完成后清理状态
             this.streamSessions.delete(stateKey);
             this.requestStates.delete(stateKey);
+            this.requestStates.delete(requestId || 'default');
             results.push(template);
             return results.length === 1 ? results[0] : results;
         }
@@ -1751,14 +1753,15 @@ export class CodexConverter extends BaseConverter {
             events.push(...emitter.finish({
                 stopReason,
                 usage: anthropicUsageFromInclusiveInput({
-                    inputTokens: chunk.response.usage?.input_tokens || 0,
-                    cachedTokens: this.getCachedInputTokens(chunk.response.usage),
-                    outputTokens: chunk.response.usage?.output_tokens || 0
+                    inputTokens: chunk.response?.usage?.input_tokens || 0,
+                    cachedTokens: this.getCachedInputTokens(chunk.response?.usage),
+                    outputTokens: chunk.response?.usage?.output_tokens || 0
                 })
             }));
             // 清理该请求的流状态
             this.streamSessions.delete(stateKey);
             this.requestStates.delete(stateKey);
+            this.requestStates.delete(requestId || 'default');
             return events;
         }
 

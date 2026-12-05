@@ -227,22 +227,10 @@ export class OpenAIResponsesApiService {
     }
 
     async generateContent<T = unknown>(_model: string, requestBody: Record<string, unknown>): Promise<T> {
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
-
         return this.callApi<T>('/responses', requestBody);
     }
 
     async *generateContentStream(_model: string, requestBody: Record<string, unknown>): AsyncGenerator<unknown> {
-        // 临时存储 monitorRequestId
-        if (requestBody._monitorRequestId) {
-            this.config._monitorRequestId = requestBody._monitorRequestId;
-            delete requestBody._monitorRequestId;
-        }
-
         yield* this.streamApi('/responses', requestBody);
     }
 

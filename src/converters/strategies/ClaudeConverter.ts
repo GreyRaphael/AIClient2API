@@ -451,8 +451,10 @@ export class ClaudeConverter extends BaseConverter {
                         logger.warn(`Invalid OPENAI_REASONING_MAX_TOKENS value '${envMaxTokens}': expected a positive integer`);
                     }
                 }
-                if (!envMaxTokens) {
-                    throw new Error("For OpenAI reasoning models, max_completion_tokens is required.");
+                if (maxCompletionTokens === null) {
+                    const error = new Error("For OpenAI reasoning models, max_completion_tokens is required.") as Error & { status?: number };
+                    error.status = 400;
+                    throw error;
                 }
             }
             openaiRequest.max_completion_tokens = maxCompletionTokens;
@@ -762,6 +764,24 @@ export class ClaudeConverter extends BaseConverter {
                                     arguments: ""
                                 }
                             }]
+                        },
+                        finish_reason: null
+                    }]
+                };
+            }
+
+            // 处理 thinking 类型
+            if (contentBlock && contentBlock.type === 'thinking') {
+                return {
+                    id: chunkId,
+                    object: "chat.completion.chunk",
+                    created: timestamp,
+                    model: model,
+                    system_fingerprint: "",
+                    choices: [{
+                        index: 0,
+                        delta: {
+                            reasoning_content: ""
                         },
                         finish_reason: null
                     }]
@@ -2172,15 +2192,17 @@ export class ClaudeConverter extends BaseConverter {
 
         // content_block_stop 事件
         if (claudeChunk.type === 'content_block_stop') {
-            if (emitter.currentToolCallId) {
-                const index = claudeChunk.index ?? 0;
-                const toolState = emitter.getToolState(index);
-                if (toolState?.isCustom && !toolState.done) {
+            const index = claudeChunk.index ?? 0;
+            const toolState = emitter.getToolState(index);
+            if (toolState && !toolState.done) {
+                if (toolState.isCustom) {
                     const parsed = safeParseJSON(toolState.arguments || '{}');
                     events.push(...emitter.toolCallCustomInput(index, extractCustomToolInput(parsed)));
                 }
                 events.push(...emitter.toolCallDone(index));
-                emitter.currentToolCallId = null;
+                if (emitter.currentToolCallId === toolState.callId) {
+                    emitter.currentToolCallId = null;
+                }
             } else if (emitter.reasoningStarted && !emitter.reasoningDoneFlag) {
                 events.push(...emitter.reasoningDone());
             } else if (emitter.textStarted && !emitter.textDoneFlag) {

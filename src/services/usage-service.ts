@@ -135,12 +135,12 @@ function getStatus(percent: number): string {
  */
 function formatTimestamp(val: unknown): string | null {
     if (!val) return null;
-    if (typeof val === 'number') {
-        // 如果是秒（10位），转为毫秒（13位）
-        const timestamp = val < 10000000000 ? val * 1000 : val;
-        return new Date(timestamp).toISOString();
-    }
     try {
+        if (typeof val === 'number') {
+            // 如果是秒（10位），转为毫秒（13位）
+            const timestamp = val < 10000000000 ? val * 1000 : val;
+            return new Date(timestamp).toISOString();
+        }
         return new Date(val as string | number).toISOString();
     } catch (e) {
         return null;

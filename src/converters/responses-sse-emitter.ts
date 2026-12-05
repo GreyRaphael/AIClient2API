@@ -99,6 +99,8 @@ export class ResponsesSseEmitter {
     textStarted: boolean;
     textDoneFlag: boolean;
     textOutputIndex: number;
+    completedMessages: OpenAIResponsesOutputItem[];
+    completedReasonings: OpenAIResponsesOutputItem[];
     toolCalls: Map<string, ToolCallState>;
 
     constructor({
@@ -140,6 +142,8 @@ export class ResponsesSseEmitter {
         this.textStarted = false;
         this.textDoneFlag = false;
         this.textOutputIndex = -1;
+        this.completedMessages = [];
+        this.completedReasonings = [];
 
         // Tool calls (Function Call) 块管理: Map<key, ToolCallState>
         this.toolCalls = new Map();
@@ -208,9 +212,30 @@ export class ResponsesSseEmitter {
         if (!this.started) {
             events.push(...this.start());
         }
-        if (this.textStarted) return events;
+        if (this.textStarted) {
+            if (!this.textDoneFlag) return events;
+            this.completedMessages.push({
+                id: this.coreState.msgId,
+                summary: [],
+                type: 'message',
+                role: 'assistant',
+                status: 'completed',
+                content: [{
+                    type: 'output_text',
+                    text: this.coreState.fullText,
+                    annotations: [],
+                    logprobs: []
+                }]
+            });
+            this.coreState.fullText = '';
+            this.textDoneFlag = false;
+        }
         this.textStarted = true;
         this.textOutputIndex = this.nextOutputIndex++;
+        if (this.completedMessages.length > 0) {
+            this.msgId = `msg_${this.responseId}_${this.textOutputIndex}`;
+            this.coreState.msgId = this.msgId;
+        }
         this._pushEvent(events, generateOutputItemAdded(this.coreState, this.textOutputIndex));
         this._pushEvent(events, generateContentPartAdded(this.coreState, this.textOutputIndex));
         return events;
@@ -222,7 +247,7 @@ export class ResponsesSseEmitter {
     textDelta(text: string): OpenAIResponsesStreamEvent[] {
         if (this.done || !text) return [];
         const events: OpenAIResponsesStreamEvent[] = [];
-        if (!this.textStarted) {
+        if (!this.textStarted || this.textDoneFlag) {
             events.push(...this.textStart());
         }
         this._pushEvent(events, generateOutputTextDelta(this.coreState, text, this.textOutputIndex));
@@ -251,7 +276,21 @@ export class ResponsesSseEmitter {
         if (!this.started) {
             events.push(...this.start());
         }
-        if (this.reasoningStarted) return events;
+        if (this.reasoningStarted) {
+            if (!this.reasoningDoneFlag) return events;
+            this.completedReasonings.push({
+                id: this.reasoningId || '',
+                type: "reasoning",
+                status: "completed",
+                summary: [{
+                    type: "summary_text",
+                    text: this.reasoningText
+                }]
+            });
+            this.reasoningText = '';
+            this.reasoningId = null;
+            this.reasoningDoneFlag = false;
+        }
         this.reasoningStarted = true;
         this.reasoningOutputIndex = this.nextOutputIndex++;
         if (!this.reasoningId) {
@@ -286,7 +325,7 @@ export class ResponsesSseEmitter {
     reasoningDelta(delta: string): OpenAIResponsesStreamEvent[] {
         if (this.done || !delta) return [];
         const events: OpenAIResponsesStreamEvent[] = [];
-        if (!this.reasoningStarted) {
+        if (!this.reasoningStarted || this.reasoningDoneFlag) {
             events.push(...this.reasoningStart());
         }
         this.reasoningText += delta;
@@ -595,16 +634,25 @@ export class ResponsesSseEmitter {
         };
 
         const completedEvent = generateResponseCompleted(this.coreState, normalizedUsage);
+        const completedOutput = completedEvent.response?.output as OpenAIResponsesOutputItem[] | undefined;
+        if (this.completedMessages.length > 0) {
+            completedOutput?.unshift(...this.completedMessages);
+        }
         if (this.reasoningStarted) {
-            (completedEvent.response?.output as OpenAIResponsesOutputItem[] | undefined)?.unshift({
-                id: this.reasoningId || '',
-                type: "reasoning",
-                status: "completed",
-                summary: [{
-                    type: "summary_text",
-                    text: this.reasoningText
-                }]
-            });
+            completedOutput?.unshift(
+                ...this.completedReasonings,
+                {
+                    id: this.reasoningId || '',
+                    type: "reasoning",
+                    status: "completed",
+                    summary: [{
+                        type: "summary_text",
+                        text: this.reasoningText
+                    }]
+                }
+            );
+        } else if (this.completedReasonings.length > 0) {
+            completedOutput?.unshift(...this.completedReasonings);
         }
 
         const completedResponse = completedEvent.response;
